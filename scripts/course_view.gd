@@ -7,6 +7,8 @@ const STRAP_DEPTH := 0.013
 
 var _ribbon := ImmediateMesh.new()
 var _webbing := StandardMaterial3D.new()
+var _strap: MeshInstance3D
+var _rail: MeshInstance3D
 
 
 func build(line: ElasticLine) -> void:
@@ -20,7 +22,12 @@ func build(line: ElasticLine) -> void:
 
 	_webbing.vertex_color_use_as_albedo = true
 	_webbing.roughness = 0.88
-	Geometry.instance(self, _ribbon, _webbing)
+	_strap = Geometry.instance(self, _ribbon, _webbing)
+	var rail_depth := 0.09
+	_rail = Geometry.box(
+		self, Vector3(STRAP_HALF_WIDTH * 2.0, rail_depth, line.span),
+		Vector3(0.0, line.anchor_height - rail_depth * 0.5, 0.0), Geometry.material(Color("#a16b41"))
+	)
 	draw_line(line)
 
 
@@ -105,6 +112,11 @@ func _add_anchor(z: float, height: float, steel: Material, base: Material, paint
 
 
 func draw_line(line: ElasticLine) -> void:
+	_rail.visible = line.rigid
+	_strap.visible = not line.rigid
+	if line.rigid:
+		return
+
 	var top := Color("#ffd059")
 	var stripe := Color("#e0a843")
 	var underside := Color("#a96e26")

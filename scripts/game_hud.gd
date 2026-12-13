@@ -7,6 +7,8 @@ const AthleteView = preload("res://scripts/athlete_view.gd")
 
 signal dev_settings_requested
 signal tension_changed(value: float)
+signal rigid_support_toggled(enabled: bool)
+signal capture_save_requested
 signal reset_requested
 signal start_foot_selected(side: int)
 signal start_choice_cancelled
@@ -28,6 +30,10 @@ var _dev_overlay: ColorRect
 var _dev_slider: HSlider
 var _dev_value: Label
 var _dev_keys: Label
+var _rigid_support: CheckButton
+var _save_capture: Button
+var _capture_status: Label
+var _dev_resume: Button
 var _start_overlay: ColorRect
 var _start_feet: Array[Button] = []
 var _start_cancel: Button
@@ -114,9 +120,16 @@ func _build_dev_settings(root: Control) -> void:
 	var body := _modal_body(root, _dev_overlay, 432.0)
 	body.add_child(_label("Dev settings", 25, INK))
 
+	_rigid_support = CheckButton.new()
+	_rigid_support.name = "RigidSupport"
+	_rigid_support.text = "Rigid practice rail"
+	_rigid_support.add_theme_font_override("font", _type)
+	_rigid_support.toggled.connect(_on_rigid_support_toggled)
+	body.add_child(_rigid_support)
+
 	var row := HBoxContainer.new()
 	body.add_child(row)
-	row.add_child(_label("Line tension", 17, INK))
+	row.add_child(_label("Slack tension", 17, INK))
 	_spacer(row)
 	_dev_value = _label("", 17, AthleteView.SIDE_COLORS[0])
 	row.add_child(_dev_value)
@@ -129,16 +142,24 @@ func _build_dev_settings(root: Control) -> void:
 	_dev_slider.custom_minimum_size.y = 25.0
 	_dev_slider.value_changed.connect(_on_dev_tension_changed)
 	body.add_child(_dev_slider)
-	body.add_child(_label("Higher tension reduces sag and sway.", 15, QUIET))
+
+	_save_capture = _button("Save last 5 seconds…")
+	_save_capture.name = "SaveCapture"
+	_save_capture.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_save_capture.pressed.connect(capture_save_requested.emit)
+	body.add_child(_save_capture)
+	_capture_status = _label("", 14, QUIET)
+	_capture_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	body.add_child(_capture_status)
 
 	var footer := HBoxContainer.new()
 	body.add_child(footer)
 	_dev_keys = _label("", 14, QUIET)
 	footer.add_child(_dev_keys)
 	_spacer(footer)
-	var resume := _button("Resume")
-	resume.pressed.connect(dev_settings_requested.emit)
-	footer.add_child(resume)
+	_dev_resume = _button("Resume")
+	_dev_resume.pressed.connect(dev_settings_requested.emit)
+	footer.add_child(_dev_resume)
 
 
 func _build_start_choice(root: Control) -> void:
@@ -202,12 +223,42 @@ func confirm_start_choice() -> void:
 		start_choice_cancelled.emit()
 
 
-func show_dev_settings(open: bool, tension: float) -> void:
+func show_dev_settings(open: bool, tension: float, rigid: bool) -> void:
 	_dev_overlay.visible = open
 	if open:
 		_dev_slider.set_value_no_signal(tension)
 		_dev_value.text = "%d N" % roundi(tension)
-		_dev_slider.grab_focus()
+		_rigid_support.set_pressed_no_signal(rigid)
+		_dev_slider.editable = not rigid
+		if rigid:
+			_rigid_support.grab_focus()
+		else:
+			_dev_slider.grab_focus()
+
+
+func show_capture_status(seconds: float, message := "") -> void:
+	_save_capture.disabled = seconds <= 0.0
+	if not message.is_empty():
+		_capture_status.text = message
+	elif seconds > 0.0:
+		_capture_status.text = "%.1f seconds ready to save" % seconds
+	else:
+		_capture_status.text = "Play to buffer a clip."
+
+
+func move_dev_focus(direction: int) -> void:
+	var choices: Array[Control] = [_rigid_support]
+	if _dev_slider.editable:
+		choices.append(_dev_slider)
+	if not _save_capture.disabled:
+		choices.append(_save_capture)
+	choices.append(_dev_resume)
+	var current := choices.find(get_viewport().gui_get_focus_owner())
+	choices[posmod(current + direction, choices.size())].grab_focus()
+
+
+func dev_tension_has_focus() -> bool:
+	return _dev_slider.editable and _dev_slider.has_focus()
 
 
 func adjust_dev_tension(fine_steps: int, coarse_steps: int) -> void:
@@ -217,6 +268,11 @@ func adjust_dev_tension(fine_steps: int, coarse_steps: int) -> void:
 func _on_dev_tension_changed(value: float) -> void:
 	_dev_value.text = "%d N" % roundi(value)
 	tension_changed.emit(value)
+
+
+func _on_rigid_support_toggled(enabled: bool) -> void:
+	_dev_slider.editable = not enabled
+	rigid_support_toggled.emit(enabled)
 
 
 func _add_foot(row: HBoxContainer, side: int) -> void:
@@ -244,7 +300,11 @@ func show_state(walker: Walker, controls: Controls) -> void:
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
 	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"
-	_dev_keys.text = "D-pad   ← → Fine    ↑ ↓ ±1,000 N" if pad else "← → Fine    ↑ ↓ ±1,000 N"
+	if walker.line.rigid:
+		_dev_keys.text = "Bumpers   Select" if pad else "Tab   Select"
+	else:
+		var tension_keys := "← → Fine    ↑ ↓ ±1,000 N"
+		_dev_keys.text = "%s\nBumpers   Select" % tension_keys if pad else tension_keys
 	_foot_prompts[0].text = "L1 / LB" if pad else "Q"
 	_foot_prompts[1].text = "R1 / RB" if pad else "O"
 	_start_feet[0].text = "Left foot   %s" % _foot_prompts[0].text
@@ -266,6 +326,8 @@ func show_state(walker: Walker, controls: Controls) -> void:
 
 	var crouch := roundi(walker.resting_crouch() * 100.0)
 	_presets.text = "BASE CROUCH  %d%%      HANDS  %s" % [crouch, Walker.HAND_LABELS[walker.hand_reach_index]]
+	if walker.line.rigid:
+		_presets.text = "RIGID RAIL      " + _presets.text
 	if pad:
 		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Hands"
 	else:

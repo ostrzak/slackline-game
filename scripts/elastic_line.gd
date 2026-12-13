@@ -16,6 +16,7 @@ const HIGH_TENSION_RATE := 0.90
 var span: float
 var anchor_height: float
 var pretension: float
+var rigid := false
 var points := PackedVector3Array()
 var velocities := PackedVector3Array()
 
@@ -50,12 +51,14 @@ func _apply_pretension(value: float) -> void:
 func reset(station: float, weight: float) -> void:
 	_apply_pretension(pretension)
 	var load_station := clampf(station, _spacing, span - _spacing)
-	var sag := _loaded_sag(load_station, weight)
+	var sag := 0.0 if rigid else _loaded_sag(load_station, weight)
 	for i in range(SEGMENTS + 1):
 		var along := i * _spacing
 		var fraction := along / load_station if along <= load_station else (span - along) / (span - load_station)
 		points[i] = Vector3(0.0, anchor_height - sag * fraction, span * 0.5 - along)
 	velocities.fill(Vector3.ZERO)
+	if rigid:
+		return
 
 	# Relax the strap under the starting foot before play begins.
 	for i in range(1440):
@@ -86,6 +89,8 @@ func _loaded_sag(station: float, weight: float) -> float:
 
 
 func begin_step() -> void:
+	if rigid:
+		return
 	for i in range(SEGMENTS):
 		var difference := points[i + 1] - points[i]
 		var length := difference.length()
@@ -109,6 +114,8 @@ func begin_step() -> void:
 
 
 func add_force(station: float, force: Vector3) -> void:
+	if rigid:
+		return
 	var sample_index := _sample_index(station)
 	var segment := mini(int(sample_index), SEGMENTS - 1)
 	var blend := sample_index - segment
@@ -117,6 +124,8 @@ func add_force(station: float, force: Vector3) -> void:
 
 
 func integrate(delta: float) -> void:
+	if rigid:
+		return
 	for i in range(1, SEGMENTS):
 		velocities[i] += _forces[i] * (delta / NODE_MASS)
 		points[i] += velocities[i] * delta

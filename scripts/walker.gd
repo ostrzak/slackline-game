@@ -34,6 +34,7 @@ const CROUCH_PRESETS := [0.0, 0.20, 0.40, 0.60, 0.80, 0.90]
 const HAND_REACHES := [0.14, 0.27, 0.39, 0.46]
 const HAND_LABELS := ["TUCKED", "CLOSE", "OUT", "EXTENDED"]
 const LEAN_LIMIT := Vector2(0.50, 0.52)
+const RIGID_LEAN_SPEED := 3.0
 const SUBSTEPS := 4
 const SOLE_HALF_WIDTH := 0.041
 const HEEL_LEVER := 0.088
@@ -147,9 +148,9 @@ func step(
 		_begin_fall()
 		return
 
-	# Take the new owner's current angle on the same tick as the lift.
 	var stick := left_stick if torso_owner == Side.LEFT else right_stick
-	lean = stick.limit_length() * LEAN_LIMIT
+	var target_lean := stick.limit_length() * LEAN_LIMIT
+	lean = lean.move_toward(target_lean, RIGID_LEAN_SPEED * delta) if line.rigid else target_lean
 	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
 		var crouch := maxf(left_trigger, right_trigger)
 		left_trigger = crouch
@@ -287,7 +288,9 @@ func _step_coupled_bodies(delta: float, weight_shift: Vector3) -> void:
 		var force := brace.normalized() * foot.load
 		body_force += force
 		line.add_force(pressure_station, -force)
-	body_force.z += _apply_fore_aft_support(weight_shift.z)
+	# On the rigid rail the center of pressure stays within heel, toe and sole reach.
+	if not line.rigid:
+		body_force.z += _apply_fore_aft_support(weight_shift.z)
 	line.integrate(delta)
 	velocity += body_force * (delta / MASS)
 	pelvis += velocity * delta

@@ -35,7 +35,9 @@ func _run() -> void:
 	_test_deep_crouch(ElasticLine.MIN_PRETENSION)
 	_test_deep_crouch(ElasticLine.MAX_PRETENSION)
 	_test_balance_authority()
+	_test_rigid_support()
 	_test_manual_recovery()
+	_test_manual_recovery(true)
 	_test_fore_aft_bracing()
 	for direction in [1.0, -1.0]:
 		_test_weight_transfer(direction)
@@ -56,8 +58,10 @@ func _check(condition: bool, description: String) -> void:
 		printerr("FAIL: ", description)
 
 
-func _walker(tension := ElasticLine.DEFAULT_PRETENSION) -> Walker:
-	return Walker.new(ElasticLine.new(6.4, 1.63, tension))
+func _walker(tension := ElasticLine.DEFAULT_PRETENSION, rigid := false) -> Walker:
+	var line := ElasticLine.new(6.4, 1.63, tension)
+	line.rigid = rigid
+	return Walker.new(line)
 
 
 func _test_elastic_support() -> void:
@@ -235,9 +239,32 @@ func _test_balance_authority() -> void:
 		and dual[2].feet[1].planted, "torso control takes over when both feet are planted")
 
 
-func _test_manual_recovery() -> void:
-	var walker := _walker()
-	var failed := _walker()
+func _test_rigid_support() -> void:
+	var walker := _walker(ElasticLine.MAX_PRETENSION, true)
+	var standing := walker.feet[Walker.Side.LEFT]
+	var points := walker.line.points.duplicate()
+	var start := walker.pelvis
+	for tick in range(600):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.phase == Walker.Phase.BALANCING and walker.pelvis.distance_to(start) < 0.001
+		and is_equal_approx(standing.sole.y, walker.line.anchor_height) and walker.line.points == points,
+		"the rigid rail stays level under load and supports a steady centered stance")
+
+	walker.step(TICK, Vector2.RIGHT, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.lean.x > 0.0 and walker.lean.x < Walker.LEAN_LIMIT.x * 0.25,
+		"the torso begins leaning without snapping to its full angle on the rail")
+
+	walker.reset()
+	walker.pelvis.z += 0.16
+	for tick in range(300):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.phase == Walker.Phase.LANDED and walker.line.points == points,
+		"the rigid rail cannot pull the hips back from beyond the sole with neutral input")
+
+
+func _test_manual_recovery(rigid := false) -> void:
+	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, rigid)
+	var failed := _walker(ElasticLine.DEFAULT_PRETENSION, rigid)
 	for frame in range(16):
 		walker.step(TICK, Vector2.ZERO, Vector2(0.72, 0.0), 0.0, 0.0, 0)
 		failed.step(TICK, Vector2.ZERO, Vector2(0.72, 0.0), 0.0, 0.0, 0)
@@ -253,10 +280,11 @@ func _test_manual_recovery() -> void:
 		walker.step(TICK, Vector2.ZERO, stick, 0.0, 0.0, 0)
 		failed.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
 
-	_check(failed.phase == Walker.Phase.LANDED, "a sustained lateral wobble still needs player correction")
+	var surface := "the rigid rail" if rigid else "the slackline"
+	_check(failed.phase == Walker.Phase.LANDED, "a sustained lateral wobble needs player correction on %s" % surface)
 	_check(walker.phase == Walker.Phase.BALANCING and walker.lean == Vector2.ZERO
 		and absf(walker.pelvis.x) < 0.025 and absf(walker.velocity.x) < 0.04,
-		"the free leg can recover a visible lateral wobble with a neutral torso")
+		"the free leg can recover a visible wobble with a neutral torso on %s" % surface)
 
 
 func _test_fore_aft_bracing() -> void:
@@ -577,6 +605,19 @@ func _test_game_inputs() -> void:
 		and walker.line.pretension == test_tension
 		and is_equal_approx(walker.feet[1].station, walker.line.span / 3.0),
 		"O chooses a right-foot start at the selected tension")
+
+	_key_tap(KEY_P)
+	await _ticks(2)
+	var rail := panel.find_child("RigidSupport", true, false) as CheckButton
+	var slider := panel.find_child("LineTension", true, false) as HSlider
+	rail.button_pressed = true
+	_check(panel.visible and walker.line.rigid and not slider.editable and walker.feet[1].planted
+		and is_equal_approx(walker.feet[1].sole.y, walker.line.anchor_height),
+		"the menu switches to the fixed rail at the chosen starting foot")
+	rail.button_pressed = false
+	_check(not walker.line.rigid and slider.editable and walker.line.pretension == test_tension
+		and walker.feet[1].sole.y < walker.line.anchor_height,
+		"switching back restores the slack course and its selected tension")
 	game.queue_free()
 
 

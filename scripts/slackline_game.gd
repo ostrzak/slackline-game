@@ -6,6 +6,7 @@ const Controls = preload("res://scripts/controls.gd")
 const CourseView = preload("res://scripts/course_view.gd")
 const AthleteView = preload("res://scripts/athlete_view.gd")
 const GameHud = preload("res://scripts/game_hud.gd")
+const GameplayCapture = preload("res://scripts/gameplay_capture.gd")
 
 const SPAN := 6.4
 const ANCHOR_HEIGHT := 1.63
@@ -22,6 +23,8 @@ var controls := Controls.new()
 var _course := CourseView.new()
 var _athlete := AthleteView.new()
 var _hud := GameHud.new()
+var _capture := GameplayCapture.new()
+var _save_dialog := FileDialog.new()
 var _camera := Camera3D.new()
 var _follow_z := 0.0
 var _menu := Menu.NONE
@@ -42,9 +45,22 @@ func _ready() -> void:
 	_hud.build()
 	_hud.dev_settings_requested.connect(_toggle_dev_settings)
 	_hud.tension_changed.connect(line.set_pretension)
+	_hud.rigid_support_toggled.connect(_set_rigid_support)
+	_hud.capture_save_requested.connect(_open_capture_save)
 	_hud.reset_requested.connect(_open_start_choice)
 	_hud.start_foot_selected.connect(_reset_on)
 	_hud.start_choice_cancelled.connect(_close_start_choice)
+	_capture.name = "GameplayCapture"
+	add_child(_capture)
+	_save_dialog.name = "CaptureSaveDialog"
+	_save_dialog.title = "Save gameplay capture"
+	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_save_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
+	_save_dialog.filters = PackedStringArray(["*.avi ; AVI video"])
+	_save_dialog.file_selected.connect(_save_capture_to)
+	add_child(_save_dialog)
+	var movies := OS.get_system_dir(OS.SYSTEM_DIR_MOVIES)
+	_save_dialog.current_dir = movies if DirAccess.dir_exists_absolute(movies) else OS.get_user_data_dir()
 
 	_camera.name = "FollowCamera"
 	_camera.fov = 49.0
@@ -62,6 +78,8 @@ func _ready() -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if _save_dialog.visible:
+		return
 	controls.handle(event)
 	if _menu == Menu.START_FOOT:
 		_handle_start_choice(event)
@@ -69,7 +87,10 @@ func _input(event: InputEvent) -> void:
 		_toggle_dev_settings()
 		get_viewport().set_input_as_handled()
 	elif _menu == Menu.DEV_SETTINGS:
-		if controls.dpad_x != 0 or controls.dpad_y != 0:
+		if event is InputEventJoypadButton and controls.bumpers in [1, 2]:
+			_hud.move_dev_focus(-1 if controls.bumpers == 1 else 1)
+			get_viewport().set_input_as_handled()
+		elif _hud.dev_tension_has_focus() and (controls.dpad_x != 0 or controls.dpad_y != 0):
 			_hud.adjust_dev_tension(controls.dpad_x, controls.dpad_y)
 			get_viewport().set_input_as_handled()
 		controls.clear_presses()
@@ -79,14 +100,45 @@ func _input(event: InputEvent) -> void:
 
 
 func _toggle_dev_settings() -> void:
-	_menu = Menu.NONE if _menu == Menu.DEV_SETTINGS else Menu.DEV_SETTINGS
+	var opening := _menu != Menu.DEV_SETTINGS
+	_set_menu(Menu.DEV_SETTINGS if opening else Menu.NONE)
+	if opening:
+		_hud.show_capture_status(_capture.duration())
+	_hud.show_dev_settings(opening, line.pretension, line.rigid)
+
+
+func _set_menu(menu: Menu) -> void:
+	_menu = menu
+	_capture.set_paused(menu != Menu.NONE)
 	controls.clear_presses()
-	_hud.show_dev_settings(_menu == Menu.DEV_SETTINGS, line.pretension)
+
+
+func _set_rigid_support(enabled: bool) -> void:
+	if line.rigid == enabled:
+		return
+	line.rigid = enabled
+	walker.reset(_starting_side)
+	_follow_z = walker.pelvis.z
+
+
+func _open_capture_save() -> void:
+	if _menu != Menu.DEV_SETTINGS or _capture.duration() <= 0.0:
+		return
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+	_save_dialog.current_file = "Slackline-%s.avi" % stamp
+	_save_dialog.popup_centered_ratio(0.75)
+
+
+func _save_capture_to(path: String) -> void:
+	var error := _capture.save(path)
+	var message := "Saved %s" % path.get_file()
+	if error != OK:
+		message = "Could not save the capture (%s)." % error_string(error)
+	_hud.show_capture_status(_capture.duration(), message)
 
 
 func _open_start_choice() -> void:
-	_menu = Menu.START_FOOT
-	controls.clear_presses()
+	_set_menu(Menu.START_FOOT)
 	_hud.show_start_choice(true)
 	_hud.focus_start_foot(_starting_side)
 
@@ -112,8 +164,7 @@ func _handle_start_choice(event: InputEvent) -> void:
 
 
 func _close_start_choice() -> void:
-	_menu = Menu.NONE
-	controls.clear_presses()
+	_set_menu(Menu.NONE)
 	_hud.show_start_choice(false)
 
 
