@@ -4,12 +4,17 @@ const Walker = preload("res://scripts/walker.gd")
 const ElasticLine = preload("res://scripts/elastic_line.gd")
 const Controls = preload("res://scripts/controls.gd")
 const AthleteView = preload("res://scripts/athlete_view.gd")
+const FollowCamera = preload("res://scripts/follow_camera.gd")
 
 signal dev_settings_requested
 signal tension_changed(value: float)
 signal rigid_support_toggled(enabled: bool)
 signal postural_reflex_toggled(enabled: bool)
 signal capture_save_requested
+signal camera_settings_requested
+signal camera_settings_closed
+signal camera_adjusted(value: float, index: int)
+signal camera_reset_requested
 signal reset_requested
 signal start_foot_selected(side: int)
 signal start_choice_cancelled
@@ -23,7 +28,12 @@ var _foot_assignments: Array[Label] = []
 var _foot_prompts: Array[Label] = []
 var _reset: Button
 var _hint: Label
-var _camera_hint: Label
+var _camera_button: Button
+var _camera_overlay: ColorRect
+var _camera_sliders: Array[HSlider] = []
+var _camera_values: Array[Label] = []
+var _camera_reset: Button
+var _camera_back: Button
 var _presets: Label
 var _fall: CenterContainer
 var _fall_hint: Label
@@ -90,13 +100,8 @@ func build() -> void:
 	var prompt_panel := _panel(SURFACE, Color("#415a5b"), 12, 6)
 	prompt_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	layout.add_child(prompt_panel)
-	var prompts := VBoxContainer.new()
-	prompts.add_theme_constant_override("separation", 3)
-	prompt_panel.add_child(prompts)
 	_hint = _label("", 15, QUIET)
-	prompts.add_child(_hint)
-	_camera_hint = _label("", 14, QUIET)
-	prompts.add_child(_camera_hint)
+	prompt_panel.add_child(_hint)
 
 	_fall = CenterContainer.new()
 	_fall.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -119,6 +124,7 @@ func build() -> void:
 	fall_text.add_child(_fall_hint)
 	_fall.hide()
 	_build_dev_settings(root)
+	_build_camera_settings(root)
 	_build_start_choice(root)
 
 
@@ -159,6 +165,12 @@ func _build_dev_settings(root: Control) -> void:
 	_dev_slider.value_changed.connect(_on_dev_tension_changed)
 	body.add_child(_dev_slider)
 
+	_camera_button = _button("Camera…")
+	_camera_button.name = "CameraSettingsButton"
+	_camera_button.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	_camera_button.pressed.connect(camera_settings_requested.emit)
+	body.add_child(_camera_button)
+
 	_save_capture = _button("Save balance data…")
 	_save_capture.name = "SaveCapture"
 	_save_capture.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
@@ -176,6 +188,74 @@ func _build_dev_settings(root: Control) -> void:
 	_dev_resume = _button("Resume")
 	_dev_resume.pressed.connect(dev_settings_requested.emit)
 	footer.add_child(_dev_resume)
+
+
+func _build_camera_settings(root: Control) -> void:
+	_camera_overlay = ColorRect.new()
+	_camera_overlay.name = "CameraSettings"
+	var body := _modal_body(root, _camera_overlay, 328.0, true)
+	body.add_child(_label("Camera", 25, INK))
+	for index in range(FollowCamera.LABELS.size()):
+		var row := HBoxContainer.new()
+		body.add_child(row)
+		row.add_child(_label(FollowCamera.LABELS[index], 15, INK))
+		_spacer(row)
+		var value := _label("", 15, QUIET)
+		row.add_child(value)
+		_camera_values.append(value)
+		var slider := HSlider.new()
+		slider.name = FollowCamera.Setting.keys()[index]
+		slider.min_value = FollowCamera.LIMITS[index].x
+		slider.max_value = FollowCamera.LIMITS[index].y
+		slider.step = FollowCamera.STEPS[index]
+		slider.value_changed.connect(_on_camera_slider_changed.bind(index))
+		body.add_child(slider)
+		_camera_sliders.append(slider)
+
+	var footer := HBoxContainer.new()
+	body.add_child(footer)
+	_camera_reset = _button("Reset view")
+	_camera_reset.name = "ResetCameraView"
+	_camera_reset.pressed.connect(camera_reset_requested.emit)
+	footer.add_child(_camera_reset)
+	_spacer(footer)
+	_camera_back = _button("Back")
+	_camera_back.pressed.connect(camera_settings_closed.emit)
+	footer.add_child(_camera_back)
+	body.add_child(_label("Tab / Bumpers   Select     ← →   Adjust", 14, QUIET))
+
+
+func show_camera_settings(open: bool) -> void:
+	_camera_overlay.visible = open
+	if open:
+		_camera_sliders[0].grab_focus()
+
+
+func show_camera_values(values: Array[float]) -> void:
+	for index in range(_camera_sliders.size()):
+		_camera_sliders[index].set_value_no_signal(values[index])
+		_camera_values[index].text = FollowCamera.FORMATS[index] % values[index]
+
+
+func move_camera_focus(direction: int) -> void:
+	var choices: Array[Control] = []
+	choices.append_array(_camera_sliders)
+	choices.append(_camera_reset)
+	choices.append(_camera_back)
+	_move_focus(choices, direction)
+
+
+func adjust_camera_slider(steps: int) -> bool:
+	var slider := get_viewport().gui_get_focus_owner() as HSlider
+	if not _camera_sliders.has(slider):
+		return false
+	slider.value += slider.step * steps
+	return true
+
+
+func _on_camera_slider_changed(value: float, index: int) -> void:
+	_camera_values[index].text = FollowCamera.FORMATS[index] % value
+	camera_adjusted.emit(value, index)
 
 
 func _build_start_choice(root: Control) -> void:
@@ -205,13 +285,18 @@ func _build_start_choice(root: Control) -> void:
 	body.add_child(_start_cancel)
 
 
-func _modal_body(root: Control, overlay: ColorRect, width: float) -> VBoxContainer:
-	overlay.color = Color("#0b191d99")
+func _modal_body(root: Control, overlay: ColorRect, width: float, left_aligned := false) -> VBoxContainer:
+	overlay.color = Color.TRANSPARENT if left_aligned else Color("#0b191d99")
 	root.add_child(overlay)
 	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var center := CenterContainer.new()
 	overlay.add_child(center)
-	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	if left_aligned:
+		center.set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE)
+		center.offset_left = 22.0
+		center.offset_right = 22.0 + width
+	else:
+		center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	var panel := _panel(SURFACE, Color("#6a908a"), 24, 20)
 	panel.custom_minimum_size.x = width
 	center.add_child(panel)
@@ -266,9 +351,14 @@ func move_dev_focus(direction: int) -> void:
 	var choices: Array[Control] = [_rigid_support, _postural_reflex]
 	if _dev_slider.editable:
 		choices.append(_dev_slider)
+	choices.append(_camera_button)
 	if not _save_capture.disabled:
 		choices.append(_save_capture)
 	choices.append(_dev_resume)
+	_move_focus(choices, direction)
+
+
+func _move_focus(choices: Array[Control], direction: int) -> void:
 	var current := choices.find(get_viewport().gui_get_focus_owner())
 	choices[posmod(current + direction, choices.size())].grab_focus()
 
@@ -313,10 +403,6 @@ func _add_foot(row: HBoxContainer, side: int) -> void:
 
 func show_state(walker: Walker, controls: Controls) -> void:
 	var pad := controls.gamepad_prompts
-	_camera_hint.text = (
-		"Hold R3 for camera     D-pad   Orbit     X / B   Zoom     A   Reset view" if pad
-		else "Right mouse drag   Orbit     Wheel   Zoom     Home   Reset view"
-	)
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
 	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"
@@ -347,15 +433,15 @@ func show_state(walker: Walker, controls: Controls) -> void:
 		assignment.add_theme_color_override("font_color", color)
 
 	var crouch := roundi(walker.resting_crouch() * 100.0)
-	_presets.text = "BASE CROUCH  %d%%      HANDS  %s" % [crouch, Walker.HAND_LABELS[walker.hand_reach_index]]
+	_presets.text = "CROUCH  %d%%      LEG SPREAD  %d cm" % [crouch, roundi(walker.leg_spread() * 100.0)]
 	if walker.line.rigid:
 		_presets.text = "RIGID RAIL      " + _presets.text
 	if walker.pending_lift != Walker.Side.NONE:
 		_hint.text = "Shifting onto the other foot. Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
 	elif pad:
-		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Hands"
+		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Leg spread"
 	else:
-		_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   Flex     ↑↓ Crouch   ←→ Hands     Shift   Fine tilt"
+		_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   Flex     ↑↓ Crouch   ←→ Leg spread     Shift   Fine tilt"
 	_fall.visible = walker.phase == Walker.Phase.LANDED
 	_fall_hint.text = "%s   Try again" % reset
 

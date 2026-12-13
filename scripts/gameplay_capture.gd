@@ -52,7 +52,8 @@ func record(
 		"pelvis_velocity_m_s": _xyz(walker.velocity),
 		"player_lean_rad": [walker.lean.x, walker.lean.y],
 		"crouch": walker.resting_crouch(),
-		"hand_reach_m": walker.hand_reach(),
+		"hand_reach_m": Walker.HAND_REACH,
+		"leg_spread_m": walker.leg_spread(),
 		"feet": feet,
 		"input": {
 			"left_stick": [left.x, left.y],

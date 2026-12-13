@@ -70,7 +70,7 @@ func show_pose(walker: Walker) -> void:
 	_hips.position = walker.pelvis
 	for side in range(2):
 		_show_leg(walker, side)
-		_show_arm(walker.side_sign(side), walker.hand_reach(), side)
+		_show_arm(walker.side_sign(side), side)
 
 
 func _show_leg(walker: Walker, side: int) -> void:
@@ -109,10 +109,10 @@ func _bend_joint(
 	return start + axis * along + pole.normalized() * bend
 
 
-func _show_arm(side: float, reach: float, index: int) -> void:
+func _show_arm(side: float, index: int) -> void:
 	var shoulder := Vector3(side * 0.205, 0.346, 0.0)
-	var wrist := shoulder + Vector3(side * reach, -0.035, -0.070)
-	var elbow := _bend_joint(shoulder, wrist, UPPER_ARM_LENGTH, FOREARM_LENGTH, Vector3.DOWN)
+	var wrist := shoulder + Vector3(side * Walker.HAND_REACH, -0.036, -0.019)
+	var elbow := _bend_joint(shoulder, wrist, UPPER_ARM_LENGTH, FOREARM_LENGTH, Vector3.BACK)
 	Geometry.connect_ends(_upper_arms[index], shoulder, elbow)
 	Geometry.connect_ends(_forearms[index], elbow, wrist)
 	_elbows[index].position = elbow

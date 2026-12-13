@@ -498,31 +498,38 @@ func _test_game_inputs() -> void:
 		"the D-pad and confirm button can choose a left-foot start")
 
 	var hands: Array = game.get_node("Athlete").get("_hands")
-	var hand_distance := absf(hands[1].position.x)
+	var elbows: Array = game.get_node("Athlete").get("_elbows")
+	var right_hand: Vector3 = hands[1].position
+	var right_elbow: Vector3 = elbows[1].position
+	var upper_arm := right_elbow - Vector3(0.205, 0.346, 0.0)
+	var forearm := right_hand - right_elbow
+	_check(right_hand.x > 0.65 and right_hand.y < 0.346 and right_hand.y > 0.27
+		and upper_arm.normalized().dot(forearm.normalized()) > 0.90,
+		"the athlete holds the arms slightly below horizontal with a shallow elbow bend")
 	var standing_height := walker.pelvis.y - walker.feet[0].sole.y
 	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	_pad_button(JOY_BUTTON_DPAD_DOWN)
 	_pad_button(JOY_BUTTON_DPAD_DOWN)
 	await _ticks(95)
-	_check(walker.hand_reach_index == 0 and absf(hands[1].position.x) < hand_distance - 0.18
-		and is_equal_approx(hands[0].position.x, -hands[1].position.x),
-		"D-pad left tucks both rendered hands toward the body")
+	_check(walker.leg_spread() < Walker.REST_WIDTH and hands[1].position.is_equal_approx(right_hand),
+		"D-pad left narrows the free-leg stance while preserving the arm pose")
 	_check(is_equal_approx(walker.resting_crouch(), 0.4) and is_equal_approx(walker.feet[0].flex, 0.4)
 		and is_equal_approx(walker.feet[1].flex, 0.4)
 		and walker.pelvis.y - walker.feet[0].sole.y < standing_height - 0.15,
 		"D-pad down sets both legs' trigger-free crouch and lowers the hips")
-	_check(is_equal_approx(walker.feet[1].sole.x - walker.pelvis.x, Walker.REST_WIDTH)
+	_check(is_equal_approx(walker.feet[1].sole.x - walker.pelvis.x, walker.leg_spread())
 		and absf(walker.feet[1].sole.z - walker.pelvis.z) < 0.015,
-		"changing the hand distance and crouch preserves the free leg's centered footprint")
+		"the spread preset changes the free foot laterally and preserves its neutral fore-aft position")
 	for press in range(3):
 		_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	_pad_button(JOY_BUTTON_DPAD_UP)
 	_pad_button(JOY_BUTTON_DPAD_UP)
 	await _ticks(95)
-	_check(walker.hand_reach_index == 3 and absf(hands[1].position.x) > hand_distance + 0.06
+	_check(walker.leg_spread() > Walker.REST_WIDTH
+		and is_equal_approx(walker.feet[1].sole.x - walker.pelvis.x, walker.leg_spread())
 		and walker.resting_crouch() == 0.0 and walker.feet[0].flex == 0.0,
-		"D-pad right extends the hands and up brings the character back to standing")
+		"D-pad right widens the stance and up brings the character back to standing")
 	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	await _ticks(2)
 	_pad_button(JOY_BUTTON_Y)
@@ -613,8 +620,12 @@ func _test_game_inputs() -> void:
 
 	var panel := game.find_child("DevSettings", true, false) as Control
 	var old_tension := walker.line.pretension
-	var old_hands := walker.hand_reach_index
+	var old_spread := walker.leg_spread()
 	var old_crouch := walker.crouch_index
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
+	await _ticks(2)
+	_check(walker.feet[0].planted and walker.feet[1].planted and walker.leg_spread() == old_spread,
+		"leg spread stays fixed while both feet are planted")
 	_key_tap(KEY_P)
 	await _ticks(3)
 	var paused_pelvis := walker.pelvis
@@ -629,8 +640,8 @@ func _test_game_inputs() -> void:
 		and walker.feet[0].planted and walker.feet[1].planted, "P opens dev settings and pauses gameplay inputs")
 	var test_tension := old_tension + ElasticLine.PRETENSION_STEP + 1000.0
 	_check(walker.line.pretension == test_tension and walker.line.pretension > 1800.0
-		and walker.hand_reach_index == old_hands and walker.crouch_index == old_crouch,
-		"Dev Settings jumps above 1,800 N without changing hands or crouch")
+		and walker.leg_spread() == old_spread and walker.crouch_index == old_crouch,
+		"Dev Settings jumps above 1,800 N without changing leg spread or crouch")
 	_pad_button(JOY_BUTTON_START)
 	await _ticks(12)
 	_check(not panel.visible and walker.line.points != paused_strap and walker.feet[1].planted,
@@ -683,59 +694,66 @@ func _test_camera_controls() -> void:
 	var center := Vector3(0.0, 1.29, game.walker.pelvis.z - 0.34)
 	var start_distance := start.distance_to(center)
 
-	var drag := InputEventMouseButton.new()
-	drag.button_index = MOUSE_BUTTON_RIGHT
-	drag.pressed = true
-	Input.parse_input_event(drag)
-	var motion := InputEventMouseMotion.new()
-	motion.relative = Vector2(70.0, -45.0)
-	motion.screen_relative = motion.relative
-	motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
-	Input.parse_input_event(motion)
+	_key_tap(KEY_P)
+	await _ticks(2)
+	var settings := game.find_child("DevSettings", true, false) as Control
+	var camera_panel := game.find_child("CameraSettings", true, false) as Control
+	var open_camera := settings.find_child("CameraSettingsButton", true, false) as Button
+	open_camera.pressed.emit()
+	await _ticks(2)
+	_check(camera_panel.visible and not settings.visible and camera.position.distance_to(start) < 0.01,
+		"Dev settings opens a paused camera preview at the current framing")
+
+	var yaw := camera_panel.find_child("YAW", true, false) as HSlider
+	var pitch := camera_panel.find_child("PITCH", true, false) as HSlider
+	var original_yaw := yaw.value
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
+	await _ticks(2)
+	_check(yaw.value > original_yaw and game.walker.leg_spread() == Walker.REST_WIDTH,
+		"the camera panel routes the D-pad to the focused slider while play is paused")
+	yaw.value += 25.0
+	pitch.value += 14.0
 	await _ticks(3)
-	var end_drag := drag.duplicate() as InputEventMouseButton
-	end_drag.pressed = false
-	Input.parse_input_event(end_drag)
 	var orbit := camera.position
 	_check(orbit.x > start.x + 0.3 and orbit.y > start.y + 0.3
 		and absf(orbit.distance_to(center) - start_distance) < 0.01,
-		"right-drag orbits horizontally and vertically while keeping the zoom")
+		"camera sliders orbit in both axes while keeping the zoom")
 
-	var wheel := InputEventMouseButton.new()
-	wheel.button_index = MOUSE_BUTTON_WHEEL_UP
-	wheel.pressed = true
-	Input.parse_input_event(wheel)
+	var basis := camera.basis
+	var pan_x := camera_panel.find_child("PAN_X", true, false) as HSlider
+	var pan_y := camera_panel.find_child("PAN_Y", true, false) as HSlider
+	pan_x.value = 0.75
+	pan_y.value = 0.50
 	await _ticks(3)
-	_check(camera.position.distance_to(center) < start_distance - 0.3, "wheel up zooms toward the athlete")
-	var zoom_out := wheel.duplicate() as InputEventMouseButton
-	zoom_out.button_index = MOUSE_BUTTON_WHEEL_DOWN
-	Input.parse_input_event(zoom_out)
-	await _ticks(3)
-	_check(absf(camera.position.distance_to(center) - start_distance) < 0.01, "wheel down zooms back out")
-	_key_tap(KEY_HOME)
-	await _ticks(3)
-	_check(camera.position.distance_to(start) < 0.01, "Home restores the original camera framing")
+	var panned := camera.position
+	_check((panned - orbit).distance_to(basis.x * 0.75 + basis.y * 0.50) < 0.01
+		and camera.basis.is_equal_approx(basis),
+		"pan translates the view in screen space without changing its angle")
 
-	var modifier := InputEventJoypadButton.new()
-	modifier.device = TEST_PAD
-	modifier.button_index = JOY_BUTTON_RIGHT_STICK
-	modifier.pressed = true
-	Input.parse_input_event(modifier)
-	_pad_button(JOY_BUTTON_DPAD_DOWN)
-	_pad_button(JOY_BUTTON_DPAD_LEFT)
-	_pad_button(JOY_BUTTON_X)
+	var zoom := camera_panel.find_child("ZOOM", true, false) as HSlider
+	zoom.value = 1.35
 	await _ticks(3)
-	_check(camera.position.y < start.y - 0.3 and camera.position.x < start.x - 0.3
-		and camera.position.distance_to(center) < start_distance - 0.3 and game.walker.crouch_index == 0,
-		"the controller modifier orbits and zooms without crouching the athlete")
-	var release := modifier.duplicate() as InputEventJoypadButton
-	release.pressed = false
-	Input.parse_input_event(release)
-	var modified_view := camera.position
-	_pad_button(JOY_BUTTON_DPAD_DOWN)
+	_check((panned - camera.position).dot(basis.z) > 1.0, "higher zoom moves the camera closer")
+	var adjusted_view := camera.position
+
+	_key_tap(KEY_ESCAPE)
+	await _ticks(2)
+	_key_tap(KEY_P)
+	await _ticks(2)
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	await _ticks(3)
-	_check(game.walker.crouch_index == 1 and camera.position.distance_to(modified_view) < 0.01,
-		"releasing the camera modifier restores the gameplay D-pad control")
+	_check(not camera_panel.visible and not settings.visible and camera.position.distance_to(adjusted_view) < 0.01
+		and game.walker.leg_spread() > Walker.REST_WIDTH,
+		"the camera keeps its framing when play resumes and D-pad adjusts leg spread again")
+
+	_key_tap(KEY_P)
+	await _ticks(2)
+	open_camera.pressed.emit()
+	var reset_view := camera_panel.find_child("ResetCameraView", true, false) as Button
+	reset_view.pressed.emit()
+	await _ticks(3)
+	_check(camera.position.distance_to(start) < 0.01 and is_zero_approx(pan_x.value) and is_zero_approx(pan_y.value),
+		"Reset view restores the original zoom, orbit and pan")
 	game.queue_free()
 
 

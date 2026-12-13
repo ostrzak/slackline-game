@@ -12,7 +12,7 @@ const FollowCamera = preload("res://scripts/follow_camera.gd")
 const SPAN := 6.4
 const ANCHOR_HEIGHT := 1.63
 
-enum Menu { NONE, DEV_SETTINGS, START_FOOT }
+enum Menu { NONE, DEV_SETTINGS, CAMERA_SETTINGS, START_FOOT }
 
 @export_range(ElasticLine.MIN_PRETENSION, ElasticLine.MAX_PRETENSION, ElasticLine.PRETENSION_STEP, "suffix:N")
 var pretension := ElasticLine.DEFAULT_PRETENSION
@@ -49,6 +49,10 @@ func _ready() -> void:
 	_hud.rigid_support_toggled.connect(_set_rigid_support)
 	_hud.postural_reflex_toggled.connect(func(enabled: bool) -> void: walker.postural_reflex_enabled = enabled)
 	_hud.capture_save_requested.connect(_open_capture_save)
+	_hud.camera_settings_requested.connect(_open_camera_settings)
+	_hud.camera_settings_closed.connect(_close_camera_settings)
+	_hud.camera_adjusted.connect(_camera.set_adjustment)
+	_hud.camera_reset_requested.connect(_reset_camera)
 	_hud.reset_requested.connect(_open_start_choice)
 	_hud.start_foot_selected.connect(_reset_on)
 	_hud.start_choice_cancelled.connect(_close_start_choice)
@@ -80,12 +84,19 @@ func _ready() -> void:
 func _input(event: InputEvent) -> void:
 	if _save_dialog.visible:
 		return
-	if _menu == Menu.NONE and _camera.handle_input(event):
-		get_viewport().set_input_as_handled()
-		return
 	controls.handle(event)
 	if _menu == Menu.START_FOOT:
 		_handle_start_choice(event)
+	elif _menu == Menu.CAMERA_SETTINGS:
+		if controls.dev_settings_requested or event.is_action_pressed("ui_cancel"):
+			_close_camera_settings()
+			get_viewport().set_input_as_handled()
+		elif event is InputEventJoypadButton and controls.bumpers in [1, 2]:
+			_hud.move_camera_focus(-1 if controls.bumpers == 1 else 1)
+			get_viewport().set_input_as_handled()
+		elif controls.dpad_x != 0 and _hud.adjust_camera_slider(controls.dpad_x):
+			get_viewport().set_input_as_handled()
+		controls.clear_presses()
 	elif controls.dev_settings_requested or (_menu == Menu.DEV_SETTINGS and event.is_action_pressed("ui_cancel")):
 		_toggle_dev_settings()
 		get_viewport().set_input_as_handled()
@@ -113,6 +124,24 @@ func _toggle_dev_settings() -> void:
 func _set_menu(menu: Menu) -> void:
 	_menu = menu
 	controls.clear_presses()
+
+
+func _open_camera_settings() -> void:
+	_set_menu(Menu.CAMERA_SETTINGS)
+	_hud.show_dev_settings(false, line.pretension, line.rigid)
+	_hud.show_camera_values(_camera.settings())
+	_hud.show_camera_settings(true)
+
+
+func _close_camera_settings() -> void:
+	_set_menu(Menu.DEV_SETTINGS)
+	_hud.show_camera_settings(false)
+	_hud.show_dev_settings(true, line.pretension, line.rigid)
+
+
+func _reset_camera() -> void:
+	_camera.reset_view()
+	_hud.show_camera_values(_camera.settings())
 
 
 func _set_rigid_support(enabled: bool) -> void:
@@ -186,7 +215,7 @@ func _on_controller_changed(_device: int, _connected: bool) -> void:
 func _physics_process(delta: float) -> void:
 	if _menu != Menu.NONE:
 		return
-	walker.adjust_hand_reach(controls.dpad_x)
+	walker.adjust_leg_spread(controls.dpad_x)
 	walker.adjust_crouch(-controls.dpad_y)
 	var left := controls.stick(Walker.Side.LEFT)
 	var right := controls.stick(Walker.Side.RIGHT)

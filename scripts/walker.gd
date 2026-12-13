@@ -31,8 +31,9 @@ const PLANT_HEIGHT := 0.13
 const MIN_STEP := 0.225
 const REST_WIDTH := 0.20
 const CROUCH_PRESETS := [0.0, 0.20, 0.40, 0.60, 0.80, 0.90]
-const HAND_REACHES := [0.14, 0.27, 0.39, 0.46]
-const HAND_LABELS := ["TUCKED", "CLOSE", "OUT", "EXTENDED"]
+const LEG_SPREADS := [0.10, 0.15, REST_WIDTH, 0.27, 0.34]
+const LEG_SPREAD_SPEED := 0.75
+const HAND_REACH := 0.466
 const LEAN_LIMIT := Vector2(0.50, 0.52)
 const RIGID_LEAN_SPEED := 3.0
 const SUBSTEPS := 4
@@ -71,7 +72,7 @@ var torso_owner := Side.LEFT
 var lean := Vector2.ZERO
 var phase := Phase.BALANCING
 var crouch_index := 0
-var hand_reach_index := 2
+var leg_spread_index := 2
 var fall_progress := 0.0
 var pending_lift := Side.NONE
 var postural_reflex_enabled := true
@@ -79,6 +80,7 @@ var postural_roll := 0.0
 var transfer_pitch := 0.0
 
 var _resting_flex := 0.0
+var _resting_width := REST_WIDTH
 var _fall_direction := Vector2.UP
 var _postural_roll_speed := 0.0
 
@@ -97,6 +99,7 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	lean = Vector2.ZERO
 	velocity = Vector3.ZERO
 	_resting_flex = resting_crouch()
+	_resting_width = leg_spread()
 	pending_lift = Side.NONE
 	postural_roll = 0.0
 	_postural_roll_speed = 0.0
@@ -124,16 +127,17 @@ func adjust_crouch(change: int) -> void:
 	crouch_index = clampi(crouch_index + change, 0, CROUCH_PRESETS.size() - 1)
 
 
-func adjust_hand_reach(change: int) -> void:
-	hand_reach_index = clampi(hand_reach_index + change, 0, HAND_REACHES.size() - 1)
+func adjust_leg_spread(change: int) -> void:
+	if phase == Phase.BALANCING and feet[Side.LEFT].planted != feet[Side.RIGHT].planted:
+		leg_spread_index = clampi(leg_spread_index + change, 0, LEG_SPREADS.size() - 1)
 
 
 func resting_crouch() -> float:
 	return CROUCH_PRESETS[crouch_index]
 
 
-func hand_reach() -> float:
-	return HAND_REACHES[hand_reach_index]
+func leg_spread() -> float:
+	return LEG_SPREADS[leg_spread_index]
 
 
 func step(
@@ -150,6 +154,7 @@ func step(
 
 	for foot in feet:
 		foot.feedback_time = maxf(0.0, foot.feedback_time - delta)
+	_resting_width = move_toward(_resting_width, leg_spread(), LEG_SPREAD_SPEED * delta)
 	_update_swing(Side.LEFT, left_stick, delta)
 	_update_swing(Side.RIGHT, right_stick, delta)
 	_toggle_feet(bumpers)
@@ -377,7 +382,7 @@ func _update_swing(side: int, stick: Vector2, delta: float) -> void:
 
 func _swing_target(side: int, stick: Vector2) -> Vector3:
 	var sweep := smoothstep(0.58, 1.0, absf(stick.x))
-	var horizontal := side_sign(side) * REST_WIDTH + stick.x * SWING_SIDE_REACH
+	var horizontal := side_sign(side) * _resting_width + stick.x * SWING_SIDE_REACH
 	horizontal += signf(stick.x) * sweep * 0.16
 	var forward := stick.y * SWING_FORWARD_REACH
 	var foot := pelvis + Vector3(horizontal, 0.0, -forward)
