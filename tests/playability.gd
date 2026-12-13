@@ -38,11 +38,15 @@ func _run() -> void:
 	_test_rigid_support()
 	_test_manual_recovery()
 	_test_manual_recovery(true)
+	_test_postural_reflex()
 	_test_fore_aft_bracing()
 	for direction in [1.0, -1.0]:
 		_test_weight_transfer(direction)
-		_test_detach_transfer(direction, true)
-		_test_detach_transfer(direction, false)
+		for lift_original in [true, false]:
+			_test_detach_transfer(direction, lift_original, _walker())
+			_test_detach_transfer(direction, lift_original, _walker(ElasticLine.MIN_PRETENSION))
+			_test_detach_transfer(direction, lift_original, _walker(ElasticLine.MAX_PRETENSION))
+			_test_detach_transfer(direction, lift_original, _walker(ElasticLine.DEFAULT_PRETENSION, true))
 	for starting_side in [Walker.Side.LEFT, Walker.Side.RIGHT]:
 		_test_walking(1.0, starting_side)
 		_test_walking(-1.0, starting_side)
@@ -164,6 +168,10 @@ func _test_catch_and_crouch() -> void:
 		"the deeper right trigger gives the same crouch")
 	_check(walker.lean == Vector2.ZERO, "triggers leave the torso command alone")
 	walker.step(TICK, Vector2(0.0, 0.2), Vector2.ZERO, 0.0, 0.0, RIGHT_BUMPER)
+	for frame in range(240):
+		if not foot.planted:
+			break
+		_step_with_roles(walker, Walker.Side.LEFT, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
 	_check(not foot.planted and walker.torso_owner == Walker.Side.LEFT,
 		"lifting the newer contact keeps the original torso owner")
 
@@ -287,6 +295,25 @@ func _test_manual_recovery(rigid := false) -> void:
 		"the free leg can recover a visible wobble with a neutral torso on %s" % surface)
 
 
+func _test_postural_reflex() -> void:
+	var slow := _walker(ElasticLine.DEFAULT_PRETENSION, true)
+	var quick := _walker(ElasticLine.DEFAULT_PRETENSION, true)
+	var far := _walker(ElasticLine.DEFAULT_PRETENSION, true)
+	var disabled := _walker(ElasticLine.DEFAULT_PRETENSION, true)
+	for walker in [slow, quick, far, disabled]:
+		walker.pelvis.x += 0.045
+	quick.velocity.x = 0.70
+	far.pelvis.x += 0.17
+	disabled.postural_reflex_enabled = false
+	for walker in [slow, quick, far, disabled]:
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(slow.postural_roll < 0.0 and absf(slow.postural_roll) < 0.005 and slow.lean == Vector2.ZERO,
+		"a small wobble gets a gradual corrective torso rotation")
+	_check(absf(quick.postural_roll) < absf(slow.postural_roll) * 0.1 and is_zero_approx(far.postural_roll),
+		"the same lean at high lateral speed and a lean beyond the recovery range get no meaningful reflex")
+	_check(is_zero_approx(disabled.postural_roll), "the postural reflex can be disabled")
+
+
 func _test_fore_aft_bracing() -> void:
 	for direction in [-1.0, 1.0]:
 		var walker := _walker()
@@ -315,13 +342,13 @@ func _test_weight_transfer(direction: float) -> void:
 	_plant_next_foot(leaning, Walker.Side.LEFT, direction)
 	var neutral_load := neutral.feet[1].load
 	var neutral_z := neutral.pelvis.z
-	for frame in range(76):
+	for frame in range(145):
 		_step_with_roles(neutral, Walker.Side.LEFT, Vector2(_side_trim(neutral), 0.0), Vector2.ZERO)
 		_step_with_roles(leaning, Walker.Side.LEFT, Vector2(_side_trim(leaning), direction * 0.16), Vector2.ZERO)
 	_check(neutral.feet[0].planted and neutral.feet[1].planted and absf(neutral.lean.y) < 0.001
 		and (neutral_z - neutral.pelvis.z) * direction > 0.10 and neutral.feet[1].load > neutral_load + 55.0,
 		"the second foot gains weight without fore-aft stick input")
-	_check((neutral.pelvis.z - leaning.pelvis.z) * direction > 0.03
+	_check((neutral.pelvis.z - leaning.pelvis.z) * direction > 0.02
 		and leaning.feet[1].load > neutral.feet[1].load + 24.0,
 		"a small torso lean can quicken the transfer toward the new foot")
 
@@ -334,8 +361,7 @@ func _test_weight_transfer(direction: float) -> void:
 		"two planted feet can settle without forcing the player to take another step")
 
 
-func _test_detach_transfer(direction: float, lift_original: bool) -> void:
-	var walker := _walker()
+func _test_detach_transfer(direction: float, lift_original: bool, walker: Walker) -> void:
 	_plant_next_foot(walker, Walker.Side.LEFT, direction)
 	# Lift early to continue the step, or lift the new foot after weight has shifted to it.
 	var transfer_ticks := 24 if lift_original else 150
@@ -346,18 +372,24 @@ func _test_detach_transfer(direction: float, lift_original: bool) -> void:
 	var remaining_side := 1 - lifted_side
 	var lifted := walker.feet[lifted_side]
 	var standing := walker.feet[remaining_side]
-	var started_off_center := lifted.planted and standing.planted and absf(walker.pelvis.z - standing.sole.z) > 0.20
-	_step_with_roles(walker, remaining_side, Vector2(_side_trim(walker), 0.0), Vector2.ZERO, 1 << lifted_side)
-	var lifted_immediately := not lifted.planted and standing.planted and walker.torso_owner == remaining_side
-	for tick in range(144):
-		_step_with_roles(walker, remaining_side, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
+	var started_planted := lifted.planted and standing.planted
+	var early_lift := absf(walker.pelvis.z - standing.sole.z) > 0.15
+	_step_with_roles(walker, Walker.Side.LEFT, Vector2(_side_trim(walker), 0.0), Vector2.ZERO, 1 << lifted_side)
+	var respected_support := not early_lift or (lifted.planted and walker.pending_lift == lifted_side)
+	for tick in range(360):
+		var owner := walker.torso_owner
+		if owner == Walker.Side.NONE:
+			break
+		_step_with_roles(walker, owner, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
 
 	var planted_direction := "forward" if direction > 0.0 else "backward"
 	var lifted_foot := "original" if lift_original else "newly planted"
-	_check(started_off_center and lifted_immediately and walker.phase == Walker.Phase.BALANCING
-		and standing.planted and absf(walker.pelvis.z - standing.sole.z) < 0.05,
-		"lifting the %s foot after a %s plant settles the hips over the remaining foot with no fore-aft input"
-		% [lifted_foot, planted_direction])
+	var surface := "rail" if walker.line.rigid else "%d N slackline" % walker.line.pretension
+	_check(started_planted and respected_support and walker.phase == Walker.Phase.BALANCING
+		and not lifted.planted and standing.planted and walker.torso_owner == remaining_side
+		and absf(walker.pelvis.z - standing.sole.z) < 0.06,
+		"lifting the %s foot after a %s plant transfers load before release on the %s"
+		% [lifted_foot, planted_direction, surface])
 
 
 func _test_walking(direction: float, starting_side: int) -> void:
@@ -373,8 +405,12 @@ func _test_walking(direction: float, starting_side: int) -> void:
 			break
 		for frame in range(102):
 			_step_with_roles(walker, owner, Vector2(_side_trim(walker), direction * 0.18), Vector2.ZERO)
-		_step_with_roles(walker, owner, Vector2.ZERO, Vector2(_side_trim(walker), 0.0), 1 << owner)
-		for frame in range(52):
+		_step_with_roles(walker, owner, Vector2(_side_trim(walker), 0.0), Vector2.ZERO, 1 << owner)
+		for frame in range(240):
+			if walker.torso_owner != owner:
+				break
+			_step_with_roles(walker, owner, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
+		for frame in range(90):
 			_step_with_roles(walker, other, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
 		if walker.phase != Walker.Phase.BALANCING or walker.torso_owner != other:
 			break
@@ -505,7 +541,7 @@ func _test_game_inputs() -> void:
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(0.12, 0.0))
 	await _ticks(44)
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
-	await _ticks(31)
+	await _ticks(85)
 	_check(walker.feet[0].planted and walker.feet[1].planted and walker.lean == Vector2.ZERO
 		and walker.pelvis.z < planting_z - 0.15 and walker.feet[1].load > 190.0,
 		"after the gamepad plant, support brings the hips and load toward the new foot")
@@ -517,12 +553,16 @@ func _test_game_inputs() -> void:
 	await _ticks(2)
 	_check(walker.lean.distance_to(left_command * Walker.LEAN_LIMIT) < 0.002,
 		"with two feet planted the original stick alone sets the lean angle")
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(_side_trim(walker), 0.0))
 	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
-	await _ticks(1)
-	await process_frame
+	for tick in range(260):
+		await _ticks(1)
+		if walker.torso_owner != Walker.Side.LEFT:
+			break
+		_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(_side_trim(walker), 0.0))
 	_check(not walker.feet[0].planted and walker.torso_owner == Walker.Side.RIGHT
 		and walker.lean.distance_to(right_command * Walker.LEAN_LIMIT) < 0.002,
-		"lifting the original foot applies the other stick's angle immediately")
+		"the queued gamepad lift hands over to the remaining stick on release")
 
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)

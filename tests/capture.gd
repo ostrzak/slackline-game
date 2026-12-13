@@ -1,7 +1,6 @@
 extends SceneTree
 
 const Game = preload("res://main.tscn")
-const Capture = preload("res://scripts/gameplay_capture.gd")
 
 var _failures := 0
 
@@ -11,52 +10,57 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	if DisplayServer.get_name() == "headless":
-		printerr("Capture checks require a rendered window. Run with --fixed-fps 20.")
-		quit(1)
-		return
-
 	var game := Game.instantiate()
 	root.add_child(game)
-	var capture := game.get_node("GameplayCapture") as Capture
+	var capture = game.capture
 	var dialog := game.get_node("CaptureSaveDialog") as FileDialog
 	var dev_panel := game.find_child("DevSettings", true, false) as Control
 	var reset_panel := game.find_child("StartFootChoice", true, false) as Control
 	var save_button := dev_panel.find_child("SaveCapture", true, false) as Button
 	var directory := OS.get_user_data_dir().path_join("capture-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
 	DirAccess.make_dir_absolute(directory)
-	var menu_clip := directory.path_join("menu.avi")
-	var full_clip := directory.path_join("full.avi")
-	var paused_clip := directory.path_join("paused.avi")
+	var menu_clip := directory.path_join("menu.json")
+	var full_clip := directory.path_join("full.json")
+	var paused_clip := directory.path_join("paused.json")
 
-	await _frames(24)
+	await _ticks(144)
 	_key_tap(KEY_P)
-	await _frames(2)
-	var before := capture.duration()
-	_check(before > 0.5 and before < 5.0 and not save_button.disabled, "play buffers a clip before the menu opens")
-	await _frames(18)
-	_check(capture.duration() == before, "Dev settings stops capturing gameplay frames")
+	await _ticks(2)
+	var before: float = capture.duration()
+	_check(before > 0.5 and before < 5.0 and not save_button.disabled, "play collects samples before the menu opens")
+	await _ticks(18)
+	_check(capture.duration() == before, "Dev settings freezes the sample buffer")
 
 	save_button.pressed.emit()
-	await _frames(4)
+	await _ticks(4)
 	_check(dialog.visible and capture.duration() == before, "the save dialog opens while capture remains paused")
 	dialog.current_path = menu_clip
 	dialog.get_ok_button().pressed.emit()
-	await _frames(4)
-	var header := FileAccess.get_file_as_bytes(menu_clip)
-	_check(header.slice(0, 4).get_string_from_ascii() == "RIFF"
-		and header.slice(8, 12).get_string_from_ascii() == "AVI ", "the menu saves an AVI video")
+	await _ticks(4)
+	var saved: Variant = JSON.parse_string(FileAccess.get_file_as_string(menu_clip))
+	_check(saved is Dictionary and saved.get("schema_version") == 1
+		and saved.get("frames", []).size() == roundi(before * Engine.physics_ticks_per_second),
+		"the menu saves versioned JSON with the buffered samples")
 	if dialog.visible:
 		dialog.hide()
 
 	_key_tap(KEY_ESCAPE)
-	await _frames(110)
+	await _ticks(630)
 	_check(not dev_panel.visible and is_equal_approx(capture.duration(), 5.0),
 		"capture resumes and keeps only five seconds")
 	_key_tap(KEY_R)
-	await _frames(2)
+	await _ticks(2)
 	_check(reset_panel.visible and capture.save(full_clip) == OK, "a full clip can be saved from the paused run")
-	await _frames(18)
+	var full: Variant = JSON.parse_string(FileAccess.get_file_as_string(full_clip))
+	if full is Dictionary and full.get("frames", []).size() == Engine.physics_ticks_per_second * 5:
+		var first: Dictionary = full.frames.front()
+		var last: Dictionary = full.frames.back()
+		_check(last.tick - first.tick == full.frames.size() - 1 and last.feet.size() == 2
+			and last.has("pelvis_velocity_m_s") and last.input.has("left_stick") and last.has("postural_roll_rad"),
+			"the last five seconds contain continuous physics ticks and balance diagnostics")
+	else:
+		_check(false, "a full recording contains five seconds of physics samples")
+	await _ticks(18)
 	_check(capture.save(paused_clip) == OK and FileAccess.get_sha256(full_clip) == FileAccess.get_sha256(paused_clip),
 		"the reset menu leaves even a full capture unchanged")
 
@@ -68,9 +72,9 @@ func _run() -> void:
 	quit(0 if _failures == 0 else 1)
 
 
-func _frames(count: int) -> void:
+func _ticks(count: int) -> void:
 	for i in range(count):
-		await process_frame
+		await physics_frame
 
 
 func _key_tap(key: Key) -> void:

@@ -1,72 +1,96 @@
-extends Node
+extends RefCounted
 
-const MjpegAvi = preload("res://scripts/mjpeg_avi.gd")
-const FRAME_SIZE := Vector2i(640, 360)
-const FPS := 20
-const MAX_FRAMES := FPS * 5
+const Walker = preload("res://scripts/walker.gd")
+const CAPTURE_SECONDS := 5
 
-var _paused := false
-var _elapsed := 0.0
-var _frames: Array[PackedByteArray] = []
-
-
-func _ready() -> void:
-	if DisplayServer.get_name() == "headless":
-		set_process(false)
-		return
-	RenderingServer.frame_post_draw.connect(_capture_drawn_frame)
+var _physics_hz := Engine.physics_ticks_per_second
+var _tick := 0
+var _run := 1
+var _frames: Array[Dictionary] = []
 
 
-func set_paused(paused: bool) -> void:
-	_paused = paused
-	_elapsed = 0.0
+func start_run() -> void:
+	_run += 1
 
 
 func duration() -> float:
-	return float(_frames.size()) / FPS
+	return float(_frames.size()) / _physics_hz
+
+
+func record(
+	walker: Walker, left: Vector2, right: Vector2, left_trigger: float, right_trigger: float, bumpers: int
+) -> void:
+	_tick += 1
+	var feet: Array[Dictionary] = []
+	for foot in walker.feet:
+		feet.append({
+			"planted": foot.planted,
+			"station_m": foot.station,
+			"sole_m": _xyz(foot.sole),
+			"load_n": foot.load,
+			"flex": foot.flex,
+			"pressure_point_m": _xyz(foot.pressure_point) if foot.planted else null,
+			"line_velocity_m_s": _xyz(walker.line.velocity_at(foot.station)) if foot.planted else null,
+			"feedback": foot.feedback if foot.feedback_time > 0.0 else ""
+		})
+	if _frames.size() >= _physics_hz * CAPTURE_SECONDS:
+		_frames.pop_front()
+	_frames.append({
+		"tick": _tick,
+		"run": _run,
+		"support": "rail" if walker.line.rigid else "slackline",
+		"tension_n": walker.line.pretension,
+		"line_midpoint_m": _xyz(walker.line.point_at(walker.line.span * 0.5)),
+		"line_midpoint_velocity_m_s": _xyz(walker.line.velocity_at(walker.line.span * 0.5)),
+		"phase": Walker.Phase.keys()[walker.phase],
+		"torso_owner": Walker.Side.keys()[walker.torso_owner],
+		"pending_lift": Walker.Side.keys()[walker.pending_lift],
+		"postural_reflex_enabled": walker.postural_reflex_enabled,
+		"postural_roll_rad": walker.postural_roll,
+		"transfer_pitch_rad": walker.transfer_pitch,
+		"pelvis_m": _xyz(walker.pelvis),
+		"pelvis_velocity_m_s": _xyz(walker.velocity),
+		"player_lean_rad": [walker.lean.x, walker.lean.y],
+		"crouch": walker.resting_crouch(),
+		"hand_reach_m": walker.hand_reach(),
+		"feet": feet,
+		"input": {
+			"left_stick": [left.x, left.y],
+			"right_stick": [right.x, right.y],
+			"left_trigger": left_trigger,
+			"right_trigger": right_trigger,
+			"lift_plant_buttons": bumpers
+		}
+	})
 
 
 func save(path: String) -> Error:
-	return MjpegAvi.save(path, _frames, FRAME_SIZE, FPS)
+	if _frames.is_empty():
+		return ERR_UNAVAILABLE
+	var header := {
+		"schema_version": 1,
+		"physics_hz": _physics_hz,
+		"duration_s": duration(),
+		"axes": ["lateral", "up", "along_line"],
+		"forward_axis": "-z",
+		"feet_order": ["LEFT", "RIGHT"]
+	}
+	var rows := PackedStringArray()
+	for frame in _frames:
+		rows.append(JSON.stringify(frame))
+	var json := JSON.stringify(header).trim_suffix("}") + ',\n"frames":[\n' + ",\n".join(rows) + "\n]}\n"
+
+	var temporary := "%s.%d-%d.tmp" % [path, OS.get_process_id(), Time.get_ticks_usec()]
+	var file := FileAccess.open(temporary, FileAccess.WRITE)
+	if file == null:
+		return FileAccess.get_open_error()
+	var written := file.store_string(json)
+	file.close()
+	var error := DirAccess.rename_absolute(temporary, path) if written else ERR_FILE_CANT_WRITE
+	if error != OK:
+		DirAccess.remove_absolute(temporary)
+	return error
 
 
-func _process(delta: float) -> void:
-	if not _paused:
-		_elapsed += delta
-
-
-func _capture_drawn_frame() -> void:
-	if _paused or not can_process():
-		return
-	var frames_due := floori(_elapsed * FPS)
-	if frames_due < 1:
-		return
-	_elapsed -= float(frames_due) / FPS
-
-	var image := get_viewport().get_texture().get_image()
-	if image == null or image.is_empty():
-		return
-	var frame := _fit_frame(image).save_jpg_to_buffer(0.78)
-	if frame.is_empty():
-		return
-	# Fill missed intervals at low render rates without speeding up playback.
-	var previous: PackedByteArray = frame if _frames.is_empty() else _frames.back()
-	for i in range(mini(frames_due, MAX_FRAMES) - 1):
-		_frames.append(previous)
-	_frames.append(frame)
-	if _frames.size() > MAX_FRAMES:
-		_frames = _frames.slice(_frames.size() - MAX_FRAMES)
-
-
-func _fit_frame(image: Image) -> Image:
-	var factor := minf(float(FRAME_SIZE.x) / image.get_width(), float(FRAME_SIZE.y) / image.get_height())
-	var fitted_size := Vector2i(
-		maxi(1, roundi(image.get_width() * factor)), maxi(1, roundi(image.get_height() * factor))
-	)
-	image.convert(Image.FORMAT_RGB8)
-	image.resize(fitted_size.x, fitted_size.y, Image.INTERPOLATE_BILINEAR)
-	if fitted_size == FRAME_SIZE:
-		return image
-	var frame := Image.create_empty(FRAME_SIZE.x, FRAME_SIZE.y, false, Image.FORMAT_RGB8)
-	frame.blit_rect(image, Rect2i(Vector2i.ZERO, fitted_size), (FRAME_SIZE - fitted_size) / 2)
-	return frame
+func _xyz(vector: Vector3) -> Array[float]:
+	return [vector.x, vector.y, vector.z]

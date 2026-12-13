@@ -8,6 +8,7 @@ const AthleteView = preload("res://scripts/athlete_view.gd")
 signal dev_settings_requested
 signal tension_changed(value: float)
 signal rigid_support_toggled(enabled: bool)
+signal postural_reflex_toggled(enabled: bool)
 signal capture_save_requested
 signal reset_requested
 signal start_foot_selected(side: int)
@@ -31,6 +32,7 @@ var _dev_slider: HSlider
 var _dev_value: Label
 var _dev_keys: Label
 var _rigid_support: CheckButton
+var _postural_reflex: CheckButton
 var _save_capture: Button
 var _capture_status: Label
 var _dev_resume: Button
@@ -127,6 +129,14 @@ func _build_dev_settings(root: Control) -> void:
 	_rigid_support.toggled.connect(_on_rigid_support_toggled)
 	body.add_child(_rigid_support)
 
+	_postural_reflex = CheckButton.new()
+	_postural_reflex.name = "PosturalReflex"
+	_postural_reflex.text = "Postural reflex"
+	_postural_reflex.button_pressed = true
+	_postural_reflex.add_theme_font_override("font", _type)
+	_postural_reflex.toggled.connect(postural_reflex_toggled.emit)
+	body.add_child(_postural_reflex)
+
 	var row := HBoxContainer.new()
 	body.add_child(row)
 	row.add_child(_label("Slack tension", 17, INK))
@@ -143,7 +153,7 @@ func _build_dev_settings(root: Control) -> void:
 	_dev_slider.value_changed.connect(_on_dev_tension_changed)
 	body.add_child(_dev_slider)
 
-	_save_capture = _button("Save last 5 seconds…")
+	_save_capture = _button("Save balance data…")
 	_save_capture.name = "SaveCapture"
 	_save_capture.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_save_capture.pressed.connect(capture_save_requested.emit)
@@ -241,13 +251,13 @@ func show_capture_status(seconds: float, message := "") -> void:
 	if not message.is_empty():
 		_capture_status.text = message
 	elif seconds > 0.0:
-		_capture_status.text = "%.1f seconds ready to save" % seconds
+		_capture_status.text = "%.1f seconds of gameplay data ready" % seconds
 	else:
-		_capture_status.text = "Play to buffer a clip."
+		_capture_status.text = "Play to collect balance data."
 
 
 func move_dev_focus(direction: int) -> void:
-	var choices: Array[Control] = [_rigid_support]
+	var choices: Array[Control] = [_rigid_support, _postural_reflex]
 	if _dev_slider.editable:
 		choices.append(_dev_slider)
 	if not _save_capture.disabled:
@@ -315,6 +325,8 @@ func show_state(walker: Walker, controls: Controls) -> void:
 		var assignment := _foot_assignments[side]
 		if walker.phase != Walker.Phase.BALANCING:
 			assignment.text = "FREE"
+		elif walker.pending_lift == side:
+			assignment.text = "SHIFTING WEIGHT"
 		elif foot.planted:
 			assignment.text = "PLANTED  /  LEAN" if side == walker.torso_owner else "PLANTED"
 		elif foot.feedback_time > 0.0:
@@ -328,7 +340,9 @@ func show_state(walker: Walker, controls: Controls) -> void:
 	_presets.text = "BASE CROUCH  %d%%      HANDS  %s" % [crouch, Walker.HAND_LABELS[walker.hand_reach_index]]
 	if walker.line.rigid:
 		_presets.text = "RIGID RAIL      " + _presets.text
-	if pad:
+	if walker.pending_lift != Walker.Side.NONE:
+		_hint.text = "Shifting onto the other foot. Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
+	elif pad:
 		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Hands"
 	else:
 		_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   Flex     ↑↓ Crouch   ←→ Hands     Shift   Fine tilt"

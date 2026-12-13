@@ -19,11 +19,11 @@ var pretension := ElasticLine.DEFAULT_PRETENSION
 var line: ElasticLine
 var walker: Walker
 var controls := Controls.new()
+var capture := GameplayCapture.new()
 
 var _course := CourseView.new()
 var _athlete := AthleteView.new()
 var _hud := GameHud.new()
-var _capture := GameplayCapture.new()
 var _save_dialog := FileDialog.new()
 var _camera := Camera3D.new()
 var _follow_z := 0.0
@@ -46,21 +46,20 @@ func _ready() -> void:
 	_hud.dev_settings_requested.connect(_toggle_dev_settings)
 	_hud.tension_changed.connect(line.set_pretension)
 	_hud.rigid_support_toggled.connect(_set_rigid_support)
+	_hud.postural_reflex_toggled.connect(func(enabled: bool) -> void: walker.postural_reflex_enabled = enabled)
 	_hud.capture_save_requested.connect(_open_capture_save)
 	_hud.reset_requested.connect(_open_start_choice)
 	_hud.start_foot_selected.connect(_reset_on)
 	_hud.start_choice_cancelled.connect(_close_start_choice)
-	_capture.name = "GameplayCapture"
-	add_child(_capture)
 	_save_dialog.name = "CaptureSaveDialog"
-	_save_dialog.title = "Save gameplay capture"
+	_save_dialog.title = "Save balance data"
 	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
 	_save_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
-	_save_dialog.filters = PackedStringArray(["*.avi ; AVI video"])
+	_save_dialog.filters = PackedStringArray(["*.json ; Balance data"])
 	_save_dialog.file_selected.connect(_save_capture_to)
 	add_child(_save_dialog)
-	var movies := OS.get_system_dir(OS.SYSTEM_DIR_MOVIES)
-	_save_dialog.current_dir = movies if DirAccess.dir_exists_absolute(movies) else OS.get_user_data_dir()
+	var documents := OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS)
+	_save_dialog.current_dir = documents if DirAccess.dir_exists_absolute(documents) else OS.get_user_data_dir()
 
 	_camera.name = "FollowCamera"
 	_camera.fov = 49.0
@@ -103,13 +102,12 @@ func _toggle_dev_settings() -> void:
 	var opening := _menu != Menu.DEV_SETTINGS
 	_set_menu(Menu.DEV_SETTINGS if opening else Menu.NONE)
 	if opening:
-		_hud.show_capture_status(_capture.duration())
+		_hud.show_capture_status(capture.duration())
 	_hud.show_dev_settings(opening, line.pretension, line.rigid)
 
 
 func _set_menu(menu: Menu) -> void:
 	_menu = menu
-	_capture.set_paused(menu != Menu.NONE)
 	controls.clear_presses()
 
 
@@ -118,23 +116,24 @@ func _set_rigid_support(enabled: bool) -> void:
 		return
 	line.rigid = enabled
 	walker.reset(_starting_side)
+	capture.start_run()
 	_follow_z = walker.pelvis.z
 
 
 func _open_capture_save() -> void:
-	if _menu != Menu.DEV_SETTINGS or _capture.duration() <= 0.0:
+	if _menu != Menu.DEV_SETTINGS or capture.duration() <= 0.0:
 		return
 	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
-	_save_dialog.current_file = "Slackline-%s.avi" % stamp
+	_save_dialog.current_file = "Slackline-balance-%s.json" % stamp
 	_save_dialog.popup_centered_ratio(0.75)
 
 
 func _save_capture_to(path: String) -> void:
-	var error := _capture.save(path)
+	var error := capture.save(path)
 	var message := "Saved %s" % path.get_file()
 	if error != OK:
 		message = "Could not save the capture (%s)." % error_string(error)
-	_hud.show_capture_status(_capture.duration(), message)
+	_hud.show_capture_status(capture.duration(), message)
 
 
 func _open_start_choice() -> void:
@@ -171,6 +170,7 @@ func _close_start_choice() -> void:
 func _reset_on(side: int) -> void:
 	_starting_side = side
 	walker.reset(side)
+	capture.start_run()
 	_follow_z = walker.pelvis.z
 	_close_start_choice()
 
@@ -184,10 +184,12 @@ func _physics_process(delta: float) -> void:
 		return
 	walker.adjust_hand_reach(controls.dpad_x)
 	walker.adjust_crouch(-controls.dpad_y)
-	walker.step(
-		delta, controls.stick(Walker.Side.LEFT), controls.stick(Walker.Side.RIGHT),
-		controls.trigger(Walker.Side.LEFT), controls.trigger(Walker.Side.RIGHT), controls.bumpers
-	)
+	var left := controls.stick(Walker.Side.LEFT)
+	var right := controls.stick(Walker.Side.RIGHT)
+	var left_trigger := controls.trigger(Walker.Side.LEFT)
+	var right_trigger := controls.trigger(Walker.Side.RIGHT)
+	walker.step(delta, left, right, left_trigger, right_trigger, controls.bumpers)
+	capture.record(walker, left, right, left_trigger, right_trigger, controls.bumpers)
 	controls.clear_presses()
 
 

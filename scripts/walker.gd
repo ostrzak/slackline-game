@@ -39,16 +39,17 @@ const SUBSTEPS := 4
 const SOLE_HALF_WIDTH := 0.041
 const HEEL_LEVER := 0.088
 const TOE_LEVER := 0.115
-const FORE_AFT_SUPPORT := 0.45
-const FORE_AFT_SPRING := 21.0
-const FORE_AFT_DAMPING := 6.0
-const SINGLE_SUPPORT_ACCEL := 1.6
-const DOUBLE_SUPPORT_ACCEL := 4.3
 const NEW_FOOT_SHARE := 0.64
-const DETACH_ASSIST_TIME := 0.85
-const DETACH_SUPPORT_ACCEL := 8.5
-const DETACH_SUPPORT_STRENGTH := 0.90
-const DETACH_SUPPORT_REACH_BONUS := 0.25
+const TRANSFER_LEAN_SPEED := 2.4
+const TRANSFER_MAX_SPEED := 0.40
+const PLANT_PITCH_LIMIT := 0.30
+const LIFT_PITCH_LIMIT := 0.55
+const LIFT_MIN_LOAD_SHARE := 0.55
+const LIFT_MIN_LOAD := MASS * GRAVITY * 0.40
+const LIFT_MAX_RELATIVE_SPEED := 0.18
+const REFLEX_MAX_ACCEL := 1.6
+const REFLEX_RETURN_SPRING := 28.0
+const REFLEX_DAMPING := 9.0
 
 
 class Foot:
@@ -57,6 +58,7 @@ class Foot:
 	var sole := Vector3.ZERO
 	var flex := 0.0
 	var load := 0.0
+	var pressure_point := Vector3.ZERO
 	var feedback := ""
 	var feedback_time := 0.0
 
@@ -71,10 +73,14 @@ var phase := Phase.BALANCING
 var crouch_index := 0
 var hand_reach_index := 2
 var fall_progress := 0.0
+var pending_lift := Side.NONE
+var postural_reflex_enabled := true
+var postural_roll := 0.0
+var transfer_pitch := 0.0
 
 var _resting_flex := 0.0
 var _fall_direction := Vector2.UP
-var _detach_assist_remaining := 0.0
+var _postural_roll_speed := 0.0
 
 
 func _init(strap: ElasticLine) -> void:
@@ -91,7 +97,10 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	lean = Vector2.ZERO
 	velocity = Vector3.ZERO
 	_resting_flex = resting_crouch()
-	_detach_assist_remaining = 0.0
+	pending_lift = Side.NONE
+	postural_roll = 0.0
+	_postural_roll_speed = 0.0
+	transfer_pitch = 0.0
 
 	for foot in feet:
 		foot.planted = false
@@ -105,6 +114,7 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	standing.planted = true
 	standing.load = MASS * GRAVITY
 	standing.sole = line.point_at(standing.station)
+	standing.pressure_point = standing.sole
 	pelvis = standing.sole + Vector3.UP * (_leg_reach(_resting_flex) - MASS * GRAVITY / LEG_STIFFNESS)
 	var other_side := 1 - starting_side
 	feet[other_side].sole = _swing_target(other_side, Vector2.ZERO)
@@ -143,6 +153,7 @@ func step(
 	_update_swing(Side.LEFT, left_stick, delta)
 	_update_swing(Side.RIGHT, right_stick, delta)
 	_toggle_feet(bumpers)
+	_finish_weight_transfer()
 
 	if torso_owner == Side.NONE:
 		_begin_fall()
@@ -159,11 +170,12 @@ func step(
 	_resting_flex = move_toward(_resting_flex, rest, FREE_FLEX_SPEED * delta)
 	_update_flex(feet[Side.LEFT], rest, left_trigger, delta)
 	_update_flex(feet[Side.RIGHT], rest, right_trigger, delta)
+	_update_transfer_pitch(delta, stick.y)
+	_update_postural_reflex(delta)
 
 	var weight_shift := _balance_shift()
 	for substep in range(SUBSTEPS):
 		_step_coupled_bodies(delta / SUBSTEPS, weight_shift)
-	_detach_assist_remaining = maxf(0.0, _detach_assist_remaining - delta)
 
 	var beyond_reach := false
 	for side in range(feet.size()):
@@ -213,8 +225,11 @@ func _toggle_feet(bumpers: int) -> void:
 			_try_plant(side)
 
 	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
-		var single_lift := lifts == (1 << Side.LEFT) or lifts == (1 << Side.RIGHT)
-		_detach_assist_remaining = DETACH_ASSIST_TIME if single_lift else 0.0
+		if lifts == (1 << Side.LEFT) or lifts == (1 << Side.RIGHT):
+			var side := Side.LEFT if lifts == (1 << Side.LEFT) else Side.RIGHT
+			pending_lift = Side.NONE if pending_lift == side else side
+			return
+		pending_lift = Side.NONE
 
 	for side in range(feet.size()):
 		if (lifts & (1 << side)) != 0:
@@ -228,6 +243,65 @@ func _toggle_feet(bumpers: int) -> void:
 		if feet[side].planted:
 			torso_owner = side
 			break
+
+
+func _finish_weight_transfer() -> void:
+	if pending_lift == Side.NONE:
+		return
+	var lifting := feet[pending_lift]
+	var standing_side := 1 - pending_lift
+	var standing := feet[standing_side]
+	var load := lifting.load + standing.load
+	var offset := pelvis.z - standing.sole.z
+	var relative_speed := velocity.z - line.velocity_at(standing.station).z
+	var projected_offset := offset + relative_speed * 0.25
+	if standing.load < maxf(LIFT_MIN_LOAD, load * LIFT_MIN_LOAD_SHARE) or absf(relative_speed) > LIFT_MAX_RELATIVE_SPEED:
+		return
+	if offset < -TOE_LEVER or offset > HEEL_LEVER or projected_offset < -TOE_LEVER or projected_offset > HEEL_LEVER:
+		return
+	lifting.planted = false
+	lifting.load = 0.0
+	torso_owner = standing_side
+	pending_lift = Side.NONE
+
+
+func _update_transfer_pitch(delta: float, stick_pitch: float) -> void:
+	var target_pitch := 0.0
+	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
+		var standing_z := feet[torso_owner].sole.z
+		var other_z := feet[1 - torso_owner].sole.z
+		var target_z := lerpf(standing_z, other_z, NEW_FOOT_SHARE)
+		var limit := PLANT_PITCH_LIMIT
+		if pending_lift != Side.NONE:
+			target_z = feet[1 - pending_lift].sole.z
+			limit = LIFT_PITCH_LIMIT
+		else:
+			var within_stance := clampf(pelvis.z, minf(standing_z, other_z), maxf(standing_z, other_z))
+			limit *= 1.0 - smoothstep(0.04, 0.15, absf(pelvis.z - within_stance))
+		var speed := clampf((target_z - pelvis.z) * 2.5, -TRANSFER_MAX_SPEED, TRANSFER_MAX_SPEED)
+		target_pitch = clampf((velocity.z - speed) * 2.5, -limit, limit) * (1.0 - absf(stick_pitch))
+	transfer_pitch = move_toward(transfer_pitch, target_pitch, TRANSFER_LEAN_SPEED * delta)
+
+
+func _update_postural_reflex(delta: float) -> void:
+	var standing := feet[torso_owner]
+	var other := feet[1 - torso_owner]
+	var support := standing.sole
+	var load := standing.load + other.load
+	if other.planted and load > 0.0:
+		support = support.lerp(other.sole, other.load / load)
+	var sway := atan2(pelvis.x - support.x, maxf(MIN_HIP_CLEARANCE, pelvis.y - support.y))
+	var tilt := maxf(absf(sway), absf(sway + lean.x))
+	var tilt_gain := 1.0 - smoothstep(0.035, 0.18, tilt)
+	var speed_gain := 1.0 - smoothstep(0.12, 0.65, absf(velocity.x))
+	var correction := 0.0
+	if postural_reflex_enabled and load > 1.0:
+		correction = clampf(-sway * 18.0, -REFLEX_MAX_ACCEL, REFLEX_MAX_ACCEL) * tilt_gain * speed_gain
+
+	# Integrate the reflex as torso rotation. Translation still comes from contact forces.
+	var angular_accel := correction - postural_roll * REFLEX_RETURN_SPRING - _postural_roll_speed * REFLEX_DAMPING
+	_postural_roll_speed += angular_accel * delta
+	postural_roll += _postural_roll_speed * delta
 
 
 func _try_plant(side: int) -> void:
@@ -282,58 +356,16 @@ func _step_coupled_bodies(delta: float, weight_shift: Vector3) -> void:
 		var pressure_station := foot.station - clampf(pitch, -TOE_LEVER, HEEL_LEVER)
 		var pressure_point := line.point_at(pressure_station)
 		pressure_point.x += clampf(roll, -SOLE_HALF_WIDTH, SOLE_HALF_WIDTH)
+		foot.pressure_point = pressure_point
 		var brace := pelvis + weight_shift - pressure_point
 		brace.x *= 0.73
 		brace.z *= 0.73
 		var force := brace.normalized() * foot.load
 		body_force += force
 		line.add_force(pressure_station, -force)
-	# On the rigid rail the center of pressure stays within heel, toe and sole reach.
-	if not line.rigid:
-		body_force.z += _apply_fore_aft_support(weight_shift.z)
 	line.integrate(delta)
 	velocity += body_force * (delta / MASS)
 	pelvis += velocity * delta
-
-
-func _apply_fore_aft_support(lean_shift: float) -> float:
-	var standing := feet[torso_owner]
-	var other := feet[1 - torso_owner]
-	var load := standing.load + other.load
-	if load < 1.0:
-		return 0.0
-
-	var standing_z := line.point_at(standing.station).z
-	var other_z := standing_z
-	var target_z := standing_z
-	var target_speed := line.velocity_at(standing.station).z
-	var max_accel := SINGLE_SUPPORT_ACCEL
-	var strength := FORE_AFT_SUPPORT
-	var reach_bonus := 0.0
-	if other.planted:
-		other_z = line.point_at(other.station).z
-		target_z = lerpf(standing_z, other_z, NEW_FOOT_SHARE) + lean_shift * 0.58
-		target_z = clampf(target_z, minf(standing_z, other_z), maxf(standing_z, other_z))
-		target_speed = lerpf(target_speed, line.velocity_at(other.station).z, NEW_FOOT_SHARE)
-		max_accel = DOUBLE_SUPPORT_ACCEL
-	elif _detach_assist_remaining > 0.0:
-		# Help the hips settle over the remaining foot before returning to normal support.
-		var assist := smoothstep(0.0, DETACH_ASSIST_TIME, _detach_assist_remaining)
-		max_accel = lerpf(max_accel, DETACH_SUPPORT_ACCEL, assist)
-		strength = lerpf(strength, DETACH_SUPPORT_STRENGTH, assist)
-		reach_bonus = DETACH_SUPPORT_REACH_BONUS * assist
-
-	# Support acts within reach, through the same planted feet that carry the load.
-	var outside := absf(pelvis.z - clampf(pelvis.z, minf(standing_z, other_z), maxf(standing_z, other_z)))
-	var within_reach := 1.0 - smoothstep(0.16 + reach_bonus, 0.42 + reach_bonus, outside)
-	var supported := minf(1.0, load / (MASS * GRAVITY))
-	var request := (target_z - pelvis.z) * FORE_AFT_SPRING + (target_speed - velocity.z) * FORE_AFT_DAMPING
-	var accel := clampf(request, -max_accel, max_accel) * strength * within_reach * supported
-	var brace := Vector3.BACK * (MASS * accel)
-	for foot in feet:
-		if foot.planted:
-			line.add_force(foot.station, -brace * (foot.load / load))
-	return brace.z
 
 
 func _update_swing(side: int, stick: Vector2, delta: float) -> void:
@@ -372,15 +404,16 @@ func side_sign(side: int) -> float:
 
 
 func torso_basis() -> Basis:
-	var tilt := lean
+	var tilt := lean + Vector2(postural_roll, transfer_pitch)
 	if phase != Phase.BALANCING:
-		tilt = lean.lerp(_fall_direction * 1.42, fall_progress)
+		tilt = tilt.lerp(_fall_direction * 1.42, fall_progress)
 	return Basis.from_euler(Vector3(-tilt.y, 0.0, -tilt.x))
 
 
 func _begin_fall() -> void:
 	phase = Phase.FALLING
 	torso_owner = Side.NONE
+	pending_lift = Side.NONE
 	var direction := Vector2(velocity.x, -velocity.z)
 	_fall_direction = direction.normalized() if direction.length() > 0.08 else Vector2.DOWN
 	for foot in feet:
