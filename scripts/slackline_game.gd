@@ -7,6 +7,7 @@ const CourseView = preload("res://scripts/course_view.gd")
 const AthleteView = preload("res://scripts/athlete_view.gd")
 const GameHud = preload("res://scripts/game_hud.gd")
 const GameplayCapture = preload("res://scripts/gameplay_capture.gd")
+const FollowCamera = preload("res://scripts/follow_camera.gd")
 
 const SPAN := 6.4
 const ANCHOR_HEIGHT := 1.63
@@ -25,7 +26,7 @@ var _course := CourseView.new()
 var _athlete := AthleteView.new()
 var _hud := GameHud.new()
 var _save_dialog := FileDialog.new()
-var _camera := Camera3D.new()
+var _camera := FollowCamera.new()
 var _follow_z := 0.0
 var _menu := Menu.NONE
 var _starting_side := Walker.Side.LEFT
@@ -70,7 +71,7 @@ func _ready() -> void:
 	add_child(_camera)
 	_camera.make_current()
 	_follow_z = walker.pelvis.z
-	_update_camera()
+	_camera.follow(_follow_z)
 	Input.joy_connection_changed.connect(_on_controller_changed)
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_min_size(Vector2i(820, 460))
@@ -78,6 +79,9 @@ func _ready() -> void:
 
 func _input(event: InputEvent) -> void:
 	if _save_dialog.visible:
+		return
+	if _menu == Menu.NONE and _camera.handle_input(event):
+		get_viewport().set_input_as_handled()
 		return
 	controls.handle(event)
 	if _menu == Menu.START_FOOT:
@@ -195,13 +199,7 @@ func _physics_process(delta: float) -> void:
 
 func _process(delta: float) -> void:
 	_follow_z = lerpf(_follow_z, walker.pelvis.z, 1.0 - exp(-delta * 5.0))
-	_update_camera()
+	_camera.follow(_follow_z)
 	_course.draw_line(line)
 	_athlete.show_pose(walker)
 	_hud.show_state(walker, controls)
-
-
-func _update_camera() -> void:
-	var center := Vector3(0.0, 1.29, _follow_z - 0.34)
-	_camera.position = Vector3(2.28, 3.47, _follow_z + 3.62)
-	_camera.look_at(center, Vector3.UP)

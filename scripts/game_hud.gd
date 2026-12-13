@@ -23,6 +23,7 @@ var _foot_assignments: Array[Label] = []
 var _foot_prompts: Array[Label] = []
 var _reset: Button
 var _hint: Label
+var _camera_hint: Label
 var _presets: Label
 var _fall: CenterContainer
 var _fall_hint: Label
@@ -89,8 +90,13 @@ func build() -> void:
 	var prompt_panel := _panel(SURFACE, Color("#415a5b"), 12, 6)
 	prompt_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	layout.add_child(prompt_panel)
+	var prompts := VBoxContainer.new()
+	prompts.add_theme_constant_override("separation", 3)
+	prompt_panel.add_child(prompts)
 	_hint = _label("", 15, QUIET)
-	prompt_panel.add_child(_hint)
+	prompts.add_child(_hint)
+	_camera_hint = _label("", 14, QUIET)
+	prompts.add_child(_camera_hint)
 
 	_fall = CenterContainer.new()
 	_fall.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -307,6 +313,10 @@ func _add_foot(row: HBoxContainer, side: int) -> void:
 
 func show_state(walker: Walker, controls: Controls) -> void:
 	var pad := controls.gamepad_prompts
+	_camera_hint.text = (
+		"Hold R3 for camera     D-pad   Orbit     X / B   Zoom     A   Reset view" if pad
+		else "Right mouse drag   Orbit     Wheel   Zoom     Home   Reset view"
+	)
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
 	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"

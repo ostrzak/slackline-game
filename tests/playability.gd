@@ -51,6 +51,7 @@ func _run() -> void:
 		_test_walking(1.0, starting_side)
 		_test_walking(-1.0, starting_side)
 	await _test_game_inputs()
+	await _test_camera_controls()
 	print("%d/%d slackline checks passed" % [_checks - _failures, _checks])
 	quit(0 if _failures == 0 else 1)
 
@@ -671,6 +672,71 @@ func _pad_stick(axis_x: int, axis_y: int, value: Vector2) -> void:
 	var raw := value.normalized() * lerpf(deadzone, 1.0, value.length())
 	_pad_axis(axis_x, raw.x)
 	_pad_axis(axis_y, -raw.y)
+
+
+func _test_camera_controls() -> void:
+	var game := Game.instantiate()
+	game.controls = ScriptedControls.new()
+	root.add_child(game)
+	var camera := game.get_node("FollowCamera") as Camera3D
+	var start := camera.position
+	var center := Vector3(0.0, 1.29, game.walker.pelvis.z - 0.34)
+	var start_distance := start.distance_to(center)
+
+	var drag := InputEventMouseButton.new()
+	drag.button_index = MOUSE_BUTTON_RIGHT
+	drag.pressed = true
+	Input.parse_input_event(drag)
+	var motion := InputEventMouseMotion.new()
+	motion.relative = Vector2(70.0, -45.0)
+	motion.screen_relative = motion.relative
+	motion.button_mask = MOUSE_BUTTON_MASK_RIGHT
+	Input.parse_input_event(motion)
+	await _ticks(3)
+	var end_drag := drag.duplicate() as InputEventMouseButton
+	end_drag.pressed = false
+	Input.parse_input_event(end_drag)
+	var orbit := camera.position
+	_check(orbit.x > start.x + 0.3 and orbit.y > start.y + 0.3
+		and absf(orbit.distance_to(center) - start_distance) < 0.01,
+		"right-drag orbits horizontally and vertically while keeping the zoom")
+
+	var wheel := InputEventMouseButton.new()
+	wheel.button_index = MOUSE_BUTTON_WHEEL_UP
+	wheel.pressed = true
+	Input.parse_input_event(wheel)
+	await _ticks(3)
+	_check(camera.position.distance_to(center) < start_distance - 0.3, "wheel up zooms toward the athlete")
+	var zoom_out := wheel.duplicate() as InputEventMouseButton
+	zoom_out.button_index = MOUSE_BUTTON_WHEEL_DOWN
+	Input.parse_input_event(zoom_out)
+	await _ticks(3)
+	_check(absf(camera.position.distance_to(center) - start_distance) < 0.01, "wheel down zooms back out")
+	_key_tap(KEY_HOME)
+	await _ticks(3)
+	_check(camera.position.distance_to(start) < 0.01, "Home restores the original camera framing")
+
+	var modifier := InputEventJoypadButton.new()
+	modifier.device = TEST_PAD
+	modifier.button_index = JOY_BUTTON_RIGHT_STICK
+	modifier.pressed = true
+	Input.parse_input_event(modifier)
+	_pad_button(JOY_BUTTON_DPAD_DOWN)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_X)
+	await _ticks(3)
+	_check(camera.position.y < start.y - 0.3 and camera.position.x < start.x - 0.3
+		and camera.position.distance_to(center) < start_distance - 0.3 and game.walker.crouch_index == 0,
+		"the controller modifier orbits and zooms without crouching the athlete")
+	var release := modifier.duplicate() as InputEventJoypadButton
+	release.pressed = false
+	Input.parse_input_event(release)
+	var modified_view := camera.position
+	_pad_button(JOY_BUTTON_DPAD_DOWN)
+	await _ticks(3)
+	_check(game.walker.crouch_index == 1 and camera.position.distance_to(modified_view) < 0.01,
+		"releasing the camera modifier restores the gameplay D-pad control")
+	game.queue_free()
 
 
 func _pad_axis(axis: int, value: float) -> void:
