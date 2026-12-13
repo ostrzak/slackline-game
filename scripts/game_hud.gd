@@ -1,0 +1,325 @@
+extends CanvasLayer
+
+const Walker = preload("res://scripts/walker.gd")
+const ElasticLine = preload("res://scripts/elastic_line.gd")
+const Controls = preload("res://scripts/controls.gd")
+const AthleteView = preload("res://scripts/athlete_view.gd")
+
+signal dev_settings_requested
+signal tension_changed(value: float)
+signal reset_requested
+signal start_foot_selected(side: int)
+signal start_choice_cancelled
+
+const INK := Color("#edf7ed")
+const QUIET := Color("#aac4bd")
+const SURFACE := Color("#14262aee")
+const DEV_TENSION_JUMP := 1000.0
+
+var _foot_assignments: Array[Label] = []
+var _foot_prompts: Array[Label] = []
+var _reset: Button
+var _hint: Label
+var _presets: Label
+var _fall: CenterContainer
+var _fall_hint: Label
+var _dev_button: Button
+var _dev_overlay: ColorRect
+var _dev_slider: HSlider
+var _dev_value: Label
+var _dev_keys: Label
+var _start_overlay: ColorRect
+var _start_feet: Array[Button] = []
+var _start_cancel: Button
+var _type := SystemFont.new()
+
+
+func build() -> void:
+	_type.font_names = PackedStringArray(["Bahnschrift", "Segoe UI"])
+	var root := Control.new()
+	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(root)
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+	var margin := MarginContainer.new()
+	root.add_child(margin)
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	margin.add_theme_constant_override("margin_left", 30)
+	margin.add_theme_constant_override("margin_right", 30)
+	margin.add_theme_constant_override("margin_top", 22)
+	margin.add_theme_constant_override("margin_bottom", 20)
+	var layout := VBoxContainer.new()
+	layout.add_theme_constant_override("separation", 13)
+	margin.add_child(layout)
+
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 9)
+	layout.add_child(header)
+	header.add_child(_label("SLACKLINE", 30, Color("#193431")))
+	_spacer(header)
+	_dev_button = _button("P   Dev settings")
+	_dev_button.pressed.connect(dev_settings_requested.emit)
+	header.add_child(_dev_button)
+	_reset = _button("R   Reset")
+	_reset.pressed.connect(reset_requested.emit)
+	header.add_child(_reset)
+
+	_spacer(layout)
+
+	var feet_row := HBoxContainer.new()
+	feet_row.add_theme_constant_override("separation", 8)
+	layout.add_child(feet_row)
+	_add_foot(feet_row, 0)
+	_add_foot(feet_row, 1)
+	_spacer(feet_row)
+	var presets_panel := _panel(SURFACE, Color("#415a5b"), 12, 8)
+	presets_panel.size_flags_vertical = Control.SIZE_SHRINK_END
+	feet_row.add_child(presets_panel)
+	_presets = _label("", 15, INK)
+	presets_panel.add_child(_presets)
+
+	var prompt_panel := _panel(SURFACE, Color("#415a5b"), 12, 6)
+	prompt_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	layout.add_child(prompt_panel)
+	_hint = _label("", 15, QUIET)
+	prompt_panel.add_child(_hint)
+
+	_fall = CenterContainer.new()
+	_fall.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_fall)
+	_fall.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	_fall.offset_left = -158.0
+	_fall.offset_right = 158.0
+	_fall.offset_top = -266.0
+	_fall.offset_bottom = -156.0
+	var fall_panel := _panel(Color("#14262afa"), Color("#ffb176"), 23, 12)
+	_fall.add_child(fall_panel)
+	var fall_text := VBoxContainer.new()
+	fall_text.add_theme_constant_override("separation", 4)
+	fall_panel.add_child(fall_text)
+	var title := _label("Off the line", 24, INK)
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	fall_text.add_child(title)
+	_fall_hint = _label("", 16, QUIET)
+	_fall_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	fall_text.add_child(_fall_hint)
+	_fall.hide()
+	_build_dev_settings(root)
+	_build_start_choice(root)
+
+
+func _build_dev_settings(root: Control) -> void:
+	_dev_overlay = ColorRect.new()
+	_dev_overlay.name = "DevSettings"
+	var body := _modal_body(root, _dev_overlay, 432.0)
+	body.add_child(_label("Dev settings", 25, INK))
+
+	var row := HBoxContainer.new()
+	body.add_child(row)
+	row.add_child(_label("Line tension", 17, INK))
+	_spacer(row)
+	_dev_value = _label("", 17, AthleteView.SIDE_COLORS[0])
+	row.add_child(_dev_value)
+
+	_dev_slider = HSlider.new()
+	_dev_slider.name = "LineTension"
+	_dev_slider.min_value = ElasticLine.MIN_PRETENSION
+	_dev_slider.max_value = ElasticLine.MAX_PRETENSION
+	_dev_slider.step = ElasticLine.PRETENSION_STEP
+	_dev_slider.custom_minimum_size.y = 25.0
+	_dev_slider.value_changed.connect(_on_dev_tension_changed)
+	body.add_child(_dev_slider)
+	body.add_child(_label("Higher tension reduces sag and sway.", 15, QUIET))
+
+	var footer := HBoxContainer.new()
+	body.add_child(footer)
+	_dev_keys = _label("", 14, QUIET)
+	footer.add_child(_dev_keys)
+	_spacer(footer)
+	var resume := _button("Resume")
+	resume.pressed.connect(dev_settings_requested.emit)
+	footer.add_child(resume)
+
+
+func _build_start_choice(root: Control) -> void:
+	_start_overlay = ColorRect.new()
+	_start_overlay.name = "StartFootChoice"
+	var body := _modal_body(root, _start_overlay, 426.0)
+	body.add_child(_label("Choose a starting foot", 25, INK))
+
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 10)
+	body.add_child(row)
+	for side in range(2):
+		var foot := _button("Left foot" if side == Walker.Side.LEFT else "Right foot")
+		foot.name = "StartLeft" if side == Walker.Side.LEFT else "StartRight"
+		foot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		foot.custom_minimum_size.y = 46.0
+		var accent: Color = AthleteView.SIDE_COLORS[side]
+		foot.add_theme_color_override("font_color", accent)
+		foot.add_theme_stylebox_override("normal", _style(SURFACE, accent.darkened(0.39), 11, 8))
+		foot.pressed.connect(start_foot_selected.emit.bind(side))
+		row.add_child(foot)
+		_start_feet.append(foot)
+
+	_start_cancel = _button("Cancel")
+	_start_cancel.size_flags_horizontal = Control.SIZE_SHRINK_END
+	_start_cancel.pressed.connect(start_choice_cancelled.emit)
+	body.add_child(_start_cancel)
+
+
+func _modal_body(root: Control, overlay: ColorRect, width: float) -> VBoxContainer:
+	overlay.color = Color("#0b191d99")
+	root.add_child(overlay)
+	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var center := CenterContainer.new()
+	overlay.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var panel := _panel(SURFACE, Color("#6a908a"), 24, 20)
+	panel.custom_minimum_size.x = width
+	center.add_child(panel)
+	var body := VBoxContainer.new()
+	body.add_theme_constant_override("separation", 12)
+	panel.add_child(body)
+	overlay.hide()
+	return body
+
+
+func show_start_choice(open: bool) -> void:
+	_start_overlay.visible = open
+
+
+func focus_start_foot(side: int) -> void:
+	_start_feet[side].grab_focus()
+
+
+func confirm_start_choice() -> void:
+	for side in range(_start_feet.size()):
+		if _start_feet[side].has_focus():
+			start_foot_selected.emit(side)
+			return
+	if _start_cancel.has_focus():
+		start_choice_cancelled.emit()
+
+
+func show_dev_settings(open: bool, tension: float) -> void:
+	_dev_overlay.visible = open
+	if open:
+		_dev_slider.set_value_no_signal(tension)
+		_dev_value.text = "%d N" % roundi(tension)
+		_dev_slider.grab_focus()
+
+
+func adjust_dev_tension(fine_steps: int, coarse_steps: int) -> void:
+	_dev_slider.value += _dev_slider.step * fine_steps + DEV_TENSION_JUMP * coarse_steps
+
+
+func _on_dev_tension_changed(value: float) -> void:
+	_dev_value.text = "%d N" % roundi(value)
+	tension_changed.emit(value)
+
+
+func _add_foot(row: HBoxContainer, side: int) -> void:
+	var accent: Color = AthleteView.SIDE_COLORS[side]
+	var panel := _panel(SURFACE, accent.darkened(0.39), 11, 8)
+	panel.custom_minimum_size.x = 174.0
+	row.add_child(panel)
+	var column := VBoxContainer.new()
+	column.add_theme_constant_override("separation", 3)
+	panel.add_child(column)
+	var top := HBoxContainer.new()
+	column.add_child(top)
+	top.add_child(_label("LEFT" if side == 0 else "RIGHT", 15, accent))
+	_spacer(top)
+	var prompt := _label("", 13, QUIET)
+	top.add_child(prompt)
+	_foot_prompts.append(prompt)
+	var assignment := _label("", 15, INK)
+	column.add_child(assignment)
+	_foot_assignments.append(assignment)
+
+
+func show_state(walker: Walker, controls: Controls) -> void:
+	var pad := controls.gamepad_prompts
+	var reset := "△ / Y" if pad else "R"
+	_reset.text = "%s   Reset" % reset
+	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"
+	_dev_keys.text = "D-pad   ← → Fine    ↑ ↓ ±1,000 N" if pad else "← → Fine    ↑ ↓ ±1,000 N"
+	_foot_prompts[0].text = "L1 / LB" if pad else "Q"
+	_foot_prompts[1].text = "R1 / RB" if pad else "O"
+	_start_feet[0].text = "Left foot   %s" % _foot_prompts[0].text
+	_start_feet[1].text = "Right foot   %s" % _foot_prompts[1].text
+
+	for side in range(walker.feet.size()):
+		var foot := walker.feet[side]
+		var assignment := _foot_assignments[side]
+		if walker.phase != Walker.Phase.BALANCING:
+			assignment.text = "FREE"
+		elif foot.planted:
+			assignment.text = "PLANTED  /  LEAN" if side == walker.torso_owner else "PLANTED"
+		elif foot.feedback_time > 0.0:
+			assignment.text = foot.feedback
+		else:
+			assignment.text = "BALANCE / REACH"
+		var color := Color("#ffcb93") if foot.feedback_time > 0.0 else INK
+		assignment.add_theme_color_override("font_color", color)
+
+	var crouch := roundi(walker.resting_crouch() * 100.0)
+	_presets.text = "BASE CROUCH  %d%%      HANDS  %s" % [crouch, Walker.HAND_LABELS[walker.hand_reach_index]]
+	if pad:
+		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Hands"
+	else:
+		_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   Flex     ↑↓ Crouch   ←→ Hands     Shift   Fine tilt"
+	_fall.visible = walker.phase == Walker.Phase.LANDED
+	_fall_hint.text = "%s   Try again" % reset
+
+
+func _spacer(parent: BoxContainer) -> void:
+	var space := Control.new()
+	space.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	space.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	space.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	parent.add_child(space)
+
+
+func _label(words: String, size: int, color: Color) -> Label:
+	var label := Label.new()
+	label.text = words
+	label.add_theme_font_override("font", _type)
+	label.add_theme_font_size_override("font_size", size)
+	label.add_theme_color_override("font_color", color)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return label
+
+
+func _panel(fill: Color, outline: Color, inset_x: int, inset_y: int) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", _style(fill, outline, inset_x, inset_y))
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return panel
+
+
+func _button(words: String) -> Button:
+	var button := Button.new()
+	button.text = words
+	button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	button.add_theme_font_override("font", _type)
+	button.add_theme_font_size_override("font_size", 15)
+	button.add_theme_color_override("font_color", INK)
+	button.add_theme_stylebox_override("normal", _style(SURFACE, Color("#415a5b"), 10, 6))
+	button.add_theme_stylebox_override("hover", _style(Color("#254348"), Color("#78a49b"), 10, 6))
+	button.add_theme_stylebox_override("pressed", _style(Color("#31555a"), Color("#78a49b"), 10, 6))
+	return button
+
+
+func _style(fill: Color, outline: Color, inset_x: int, inset_y: int) -> StyleBoxFlat:
+	var style := StyleBoxFlat.new()
+	style.bg_color = fill
+	style.border_color = outline
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(7)
+	style.content_margin_left = inset_x
+	style.content_margin_right = inset_x
+	style.content_margin_top = inset_y
+	style.content_margin_bottom = inset_y
+	return style

@@ -1,0 +1,596 @@
+extends SceneTree
+
+const Game = preload("res://main.tscn")
+const Controls = preload("res://scripts/controls.gd")
+const Walker = preload("res://scripts/walker.gd")
+const ElasticLine = preload("res://scripts/elastic_line.gd")
+
+const TICK := 1.0 / 120.0
+const TEST_PAD := 13
+const LEFT_BUMPER := 1 << Walker.Side.LEFT
+const RIGHT_BUMPER := 1 << Walker.Side.RIGHT
+
+
+class ScriptedControls extends Controls:
+	func handle(event: InputEvent) -> void:
+		if (event is InputEventJoypadButton or event is InputEventJoypadMotion) and event.device != TEST_PAD:
+			return
+		super.handle(event)
+
+	func refresh_device() -> void:
+		pass
+
+
+var _checks := 0
+var _failures := 0
+
+
+func _initialize() -> void:
+	_run.call_deferred()
+
+
+func _run() -> void:
+	_test_elastic_support()
+	_test_catch_and_crouch()
+	_test_deep_crouch(ElasticLine.MIN_PRETENSION)
+	_test_deep_crouch(ElasticLine.MAX_PRETENSION)
+	_test_balance_authority()
+	_test_manual_recovery()
+	_test_fore_aft_bracing()
+	_test_weight_transfer(1.0)
+	_test_weight_transfer(-1.0)
+	for starting_side in [Walker.Side.LEFT, Walker.Side.RIGHT]:
+		_test_walking(1.0, starting_side)
+		_test_walking(-1.0, starting_side)
+	await _test_game_inputs()
+	print("%d/%d slackline checks passed" % [_checks - _failures, _checks])
+	quit(0 if _failures == 0 else 1)
+
+
+func _check(condition: bool, description: String) -> void:
+	_checks += 1
+	if not condition:
+		_failures += 1
+		printerr("FAIL: ", description)
+
+
+func _walker(tension := ElasticLine.DEFAULT_PRETENSION) -> Walker:
+	return Walker.new(ElasticLine.new(6.4, 1.63, tension))
+
+
+func _test_elastic_support() -> void:
+	var walker := _walker()
+	var line := walker.line
+	var station := walker.feet[0].station
+	var start := line.point_at(0.0)
+	var end := line.point_at(line.span)
+	var loaded := line.point_at(station)
+	var resting_pelvis := walker.pelvis
+	_check(is_equal_approx(station, line.span / 3.0), "the starting foot is one third from the near anchor")
+	_check(loaded.y < line.anchor_height - 0.45, "starting foot loads the strap")
+
+	for frame in range(1200):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.phase == Walker.Phase.BALANCING and walker.pelvis.distance_to(resting_pelvis) < 0.013,
+		"the off-center loaded start stays steady over ten seconds")
+
+	var old_pelvis := walker.pelvis
+	for frame in range(36):
+		line.begin_step()
+		line.add_force(station, Vector3.RIGHT * 470.0)
+		line.integrate(TICK / 4.0)
+	for frame in range(18):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(absf(walker.pelvis.x - old_pelvis.x) > 0.008,
+		"a disturbance applied to the strap feeds back into the body")
+	_check(walker.feet[0].sole.is_equal_approx(line.point_at(station)),
+		"the planted sole follows the deformed strap")
+	_check(line.point_at(0.0) == start and line.point_at(line.span) == end, "anchors stay fixed")
+
+	walker.reset()
+	line.set_pretension(ElasticLine.MAX_PRETENSION)
+	_check(line.point_at(station).is_equal_approx(loaded), "changing tension preserves the current strap shape")
+	for frame in range(720):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.phase == Walker.Phase.BALANCING and walker.feet[0].station == station
+		and line.anchor_height - walker.feet[0].sole.y < 0.09,
+		"the live 12,000 N setting reaches a taut, loaded stance")
+	var loose := _walker(ElasticLine.MIN_PRETENSION)
+	line.set_pretension(ElasticLine.MIN_PRETENSION)
+	for frame in range(840):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(walker.phase == Walker.Phase.BALANCING and walker.feet[0].station == station
+		and absf(walker.feet[0].sole.y - loose.feet[0].sole.y) < 0.04
+		and line.point_at(0.0) == start and line.point_at(line.span) == end,
+		"loosening from maximum tension preserves the contact and anchors")
+
+	var lateral_deflections: Array[float] = []
+	for tension in [ElasticLine.MIN_PRETENSION, ElasticLine.MAX_PRETENSION]:
+		var tweaked := _walker(tension)
+		for frame in range(110):
+			tweaked.line.begin_step()
+			tweaked.line.add_force(station, Vector3.RIGHT * 240.0)
+			tweaked.line.integrate(TICK / 4.0)
+		lateral_deflections.append(tweaked.line.point_at(station).x)
+	_check(lateral_deflections[0] > lateral_deflections[1] + 0.035,
+		"the tight setting deflects less under the same lateral load")
+
+
+func _test_catch_and_crouch() -> void:
+	var walker := _walker()
+	var standing_height := walker.pelvis.y - walker.feet[0].sole.y
+	for frame in range(58):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.8, 0.0, 0)
+	_check(walker.pelvis.y - walker.feet[0].sole.y < standing_height - 0.13
+		and walker.feet[0].planted, "a planted leg crouches under the body without releasing its contact")
+	walker.reset()
+	var foot := walker.feet[1]
+	walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, RIGHT_BUMPER)
+	_check(not foot.planted and foot.feedback == "MISSED THE LINE", "a bumper misses outside the window")
+
+	var inward := -Walker.REST_WIDTH / Walker.SWING_SIDE_REACH
+	for frame in range(14):
+		walker.step(TICK, Vector2.ZERO, Vector2(inward, 0.0), 0.0, 0.0, 0)
+	walker.step(TICK, Vector2.ZERO, Vector2(inward, 0.0), 0.0, 0.0, RIGHT_BUMPER)
+	_check(not foot.planted and foot.feedback == "TOO CLOSE TO OTHER FOOT", "a shoe needs room to plant")
+
+	var reach := Vector2(inward, 0.57)
+	var resting_height := foot.sole.y
+	for frame in range(30):
+		walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.9, 0)
+	_check(foot.flex > 0.8 and walker.feet[0].flex == 0.0 and foot.sole.y > resting_height + 0.14,
+		"the free leg's trigger tucks its foot independently")
+	walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.9, RIGHT_BUMPER)
+	_check(not foot.planted and foot.feedback == "FOOT HEIGHT", "a tucked foot has to come down to plant")
+
+	walker.reset()
+	for frame in range(17):
+		walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.0, 0)
+	walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.0, RIGHT_BUMPER)
+	_check(foot.planted and walker.feet[0].load > 0.0 and foot.load > 0.0,
+		"both planted feet load separate points on the strap")
+	for frame in range(36):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.62, 0.26, 0)
+	_check(is_equal_approx(foot.flex, 0.62) and is_equal_approx(walker.feet[0].flex, 0.62),
+		"the deeper left trigger flexes both planted legs")
+	walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.26, 0.62, 0)
+	_check(is_equal_approx(foot.flex, 0.62) and is_equal_approx(walker.feet[0].flex, 0.62),
+		"the deeper right trigger gives the same crouch")
+	_check(walker.lean == Vector2.ZERO, "triggers leave the torso command alone")
+	walker.step(TICK, Vector2(0.0, 0.2), Vector2.ZERO, 0.0, 0.0, RIGHT_BUMPER)
+	_check(not foot.planted and walker.torso_owner == Walker.Side.LEFT,
+		"lifting the newer contact keeps the original torso owner")
+
+
+func _test_deep_crouch(tension: float) -> void:
+	var walker := _walker(tension)
+	var left := walker.feet[0]
+	var right := walker.feet[1]
+	walker.adjust_crouch(2)
+	for frame in range(110):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.5, 0.0, 0)
+	_check(is_equal_approx(walker.resting_crouch(), 0.4) and is_equal_approx(left.flex, 0.7)
+		and is_equal_approx(right.flex, 0.4), "half trigger covers half the remaining crouch (%d N)" % tension)
+
+	for frame in range(180):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 1.0, 0.0, 0)
+	var single_clearance := walker.pelvis.y - left.sole.y
+	_check(walker.phase == Walker.Phase.BALANCING and left.planted and is_equal_approx(left.flex, 1.0)
+		and single_clearance > Walker.MIN_HIP_CLEARANCE and single_clearance < 0.37,
+		"a full trigger reaches a supported deep crouch on one foot (%d N)" % tension)
+
+	walker.adjust_crouch(3)
+	walker.reset()
+	_check(is_equal_approx(walker.resting_crouch(), 0.9) and is_equal_approx(left.flex, 0.9)
+		and is_equal_approx(right.flex, 0.9) and is_equal_approx(right.sole.x - walker.pelvis.x, Walker.REST_WIDTH),
+		"reset at a deep resting crouch keeps the neutral foot placement (%d N)" % tension)
+	_plant_next_foot(walker, Walker.Side.LEFT, 1.0)
+	_check(left.planted and right.planted, "a foot can plant at 90%% resting crouch (%d N)" % tension)
+	for frame in range(110):
+		walker.step(TICK, Vector2(_side_trim(walker), 0.0), Vector2.ZERO, 0.0, 1.0, 0)
+	var dual_clearance := walker.pelvis.y - maxf(left.sole.y, right.sole.y)
+	_check(walker.phase == Walker.Phase.BALANCING and left.planted and right.planted
+		and is_equal_approx(left.flex, 1.0) and is_equal_approx(right.flex, 1.0) and dual_clearance < 0.37,
+		"either trigger can finish a deep crouch with both feet planted (%d N)" % tension)
+
+
+func _test_balance_authority() -> void:
+	for direction in [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]:
+		var torso := _walker()
+		var swing := _walker()
+		var axis := Vector3(direction.x, 0.0, -direction.y)
+		var original_sole := swing.feet[0].sole
+		var stick: Vector2 = direction * 0.58
+		for frame in range(24):
+			torso.step(TICK, stick, Vector2.ZERO, 0.0, 0.0, 0)
+			swing.step(TICK, Vector2.ZERO, stick, 0.0, 0.0, 0)
+		var lean_speed := torso.velocity.dot(axis)
+		var swing_speed := swing.velocity.dot(axis)
+		var min_lean_speed := 0.027 if direction.x != 0.0 else 0.016
+		var min_strap_shift := 0.008 if direction.x != 0.0 else 0.0045
+		_check(lean_speed > min_lean_speed and swing_speed > lean_speed * 2.0 and swing.lean == Vector2.ZERO,
+			"free-leg control outweighs torso control with one foot down (stick %s)" % direction)
+		_check((swing.feet[0].sole - original_sole).dot(axis) < -min_strap_shift
+			and swing.feet[0].planted and not swing.feet[1].planted,
+			"the free leg loads and moves the strap through the standing foot (stick %s)" % direction)
+
+	var dual := [_walker(), _walker(), _walker()]
+	for walker: Walker in dual:
+		var inward := -Walker.REST_WIDTH / Walker.SWING_SIDE_REACH
+		var reach := Vector2(inward, 0.57)
+		for frame in range(17):
+			walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.0, 0)
+		walker.step(TICK, Vector2.ZERO, reach, 0.0, 0.0, RIGHT_BUMPER)
+	_check(dual[0].feet[1].planted and dual[1].feet[1].planted and dual[2].feet[1].planted,
+		"the authority comparison starts with both feet planted")
+	for frame in range(24):
+		dual[0].step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+		dual[1].step(TICK, Vector2.ZERO, Vector2.RIGHT * 0.58, 0.0, 0.0, 0)
+		dual[2].step(TICK, Vector2.RIGHT * 0.58, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(dual[0].pelvis.is_equal_approx(dual[1].pelvis) and absf(dual[1].lean.x) < 0.0001,
+		"the second planted leg stops acting as a swing counterweight")
+	_check(dual[2].pelvis.x > dual[0].pelvis.x + 0.012 and dual[2].lean.x > 0.20
+		and dual[2].feet[1].planted, "torso control takes over when both feet are planted")
+
+
+func _test_manual_recovery() -> void:
+	var walker := _walker()
+	var failed := _walker()
+	for frame in range(16):
+		walker.step(TICK, Vector2.ZERO, Vector2(0.72, 0.0), 0.0, 0.0, 0)
+		failed.step(TICK, Vector2.ZERO, Vector2(0.72, 0.0), 0.0, 0.0, 0)
+	for frame in range(24):
+		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+		failed.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+
+	for frame in range(300):
+		var error := walker.pelvis.x - walker.feet[0].sole.x
+		var target_speed := -2.0 * walker.pelvis.x
+		var correction := (target_speed - walker.velocity.x) * 4.0 / 8.8 - error
+		var stick := Vector2(correction / (Walker.SWING_SIDE_REACH * Walker.SWING_LEVER), 0.0).limit_length()
+		walker.step(TICK, Vector2.ZERO, stick, 0.0, 0.0, 0)
+		failed.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+
+	_check(failed.phase == Walker.Phase.LANDED, "a sustained lateral wobble still needs player correction")
+	_check(walker.phase == Walker.Phase.BALANCING and walker.lean == Vector2.ZERO
+		and absf(walker.pelvis.x) < 0.025 and absf(walker.velocity.x) < 0.04,
+		"the free leg can recover a visible lateral wobble with a neutral torso")
+
+
+func _test_fore_aft_bracing() -> void:
+	for direction in [-1.0, 1.0]:
+		var walker := _walker()
+		var origin := walker.pelvis.z
+		for frame in range(16):
+			walker.step(TICK, Vector2.ZERO, Vector2(0.0, direction * 0.65), 0.0, 0.0, 0)
+		_check((origin - walker.pelvis.z) * direction > 0.0025,
+			"ankle bracing still allows the free leg to drive fore-aft weight shifts")
+		for frame in range(480):
+			walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+		_check(walker.phase == Walker.Phase.BALANCING and walker.lean == Vector2.ZERO
+			and absf(walker.pelvis.z - origin) < 0.026 and absf(walker.velocity.z) < 0.026,
+			"fore-aft support absorbs a small wobble with a neutral torso")
+
+		walker.reset()
+		for frame in range(195):
+			walker.step(TICK, Vector2.ZERO, Vector2(0.0, direction), 0.0, 0.0, 0)
+		_check(walker.phase != Walker.Phase.BALANCING,
+			"a sustained full fore-aft swing can overpower the automatic support")
+
+
+func _test_weight_transfer(direction: float) -> void:
+	var neutral := _walker()
+	var leaning := _walker()
+	_plant_next_foot(neutral, Walker.Side.LEFT, direction)
+	_plant_next_foot(leaning, Walker.Side.LEFT, direction)
+	var neutral_load := neutral.feet[1].load
+	var neutral_z := neutral.pelvis.z
+	for frame in range(76):
+		_step_with_roles(neutral, Walker.Side.LEFT, Vector2(_side_trim(neutral), 0.0), Vector2.ZERO)
+		_step_with_roles(leaning, Walker.Side.LEFT, Vector2(_side_trim(leaning), direction * 0.16), Vector2.ZERO)
+	_check(neutral.feet[0].planted and neutral.feet[1].planted and absf(neutral.lean.y) < 0.001
+		and (neutral_z - neutral.pelvis.z) * direction > 0.10 and neutral.feet[1].load > neutral_load + 55.0,
+		"the second foot gains weight without fore-aft stick input")
+	_check((neutral.pelvis.z - leaning.pelvis.z) * direction > 0.03
+		and leaning.feet[1].load > neutral.feet[1].load + 24.0,
+		"a small torso lean can quicken the transfer toward the new foot")
+
+	for frame in range(280):
+		_step_with_roles(neutral, Walker.Side.LEFT, Vector2(_side_trim(neutral), 0.0), Vector2.ZERO)
+	var near_limit := minf(neutral.feet[0].sole.z, neutral.feet[1].sole.z)
+	var far_limit := maxf(neutral.feet[0].sole.z, neutral.feet[1].sole.z)
+	_check(neutral.phase == Walker.Phase.BALANCING and neutral.feet[0].planted and neutral.feet[1].planted
+		and neutral.pelvis.z >= near_limit and neutral.pelvis.z <= far_limit and absf(neutral.velocity.z) < 0.065,
+		"two planted feet can settle without forcing the player to take another step")
+
+
+func _test_walking(direction: float, starting_side: int) -> void:
+	var walker := _walker()
+	walker.reset(starting_side)
+	var transfers := 0
+	var start_z := walker.pelvis.z
+	for stride in range(4):
+		var owner := walker.torso_owner
+		var other := 1 - owner
+		_plant_next_foot(walker, owner, direction)
+		if not walker.feet[other].planted:
+			break
+		for frame in range(102):
+			_step_with_roles(walker, owner, Vector2(_side_trim(walker), direction * 0.18), Vector2.ZERO)
+		_step_with_roles(walker, owner, Vector2.ZERO, Vector2(_side_trim(walker), 0.0), 1 << owner)
+		for frame in range(52):
+			_step_with_roles(walker, other, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
+		if walker.phase != Walker.Phase.BALANCING or walker.torso_owner != other:
+			break
+		transfers += 1
+
+	var label := "forward" if direction > 0.0 else "backward"
+	var foot := "left" if starting_side == Walker.Side.LEFT else "right"
+	_check(transfers == 4 and walker.phase == Walker.Phase.BALANCING
+		and (start_z - walker.pelvis.z) * direction > 1.36,
+		"four steps %s starting on the %s foot with small torso trims" % [label, foot])
+
+
+func _plant_next_foot(walker: Walker, owner: int, direction: float) -> void:
+	var other := 1 - owner
+	var support := walker.feet[owner]
+	var width := Walker.REST_WIDTH * walker.side_sign(other)
+	var aim := Vector2(0.0, 0.58 * direction)
+	for frame in range(20):
+		aim.x = clampf((support.sole.x - walker.pelvis.x - width) / Walker.SWING_SIDE_REACH, -0.65, 0.65)
+		_step_with_roles(walker, owner, Vector2(_side_trim(walker), 0.0), aim)
+	_step_with_roles(walker, owner, Vector2(_side_trim(walker), 0.0), aim, 1 << other)
+
+
+func _side_trim(walker: Walker) -> float:
+	return clampf(-walker.pelvis.x * 7.0 - walker.velocity.x * 2.4, -0.4, 0.4)
+
+
+func _step_with_roles(walker: Walker, owner: int, torso: Vector2, swing: Vector2, bumper := 0) -> void:
+	var left := torso if owner == Walker.Side.LEFT else swing
+	var right := torso if owner == Walker.Side.RIGHT else swing
+	walker.step(TICK, left, right, 0.0, 0.0, bumper)
+
+
+func _test_game_inputs() -> void:
+	var game := Game.instantiate()
+	# Keep physical controllers from taking over the scripted gamepad.
+	game.controls = ScriptedControls.new()
+	root.add_child(game)
+	_pad_button(JOY_BUTTON_A)
+	await _ticks(2)
+	var walker: Walker = game.walker
+	var chooser := game.find_child("StartFootChoice", true, false) as Control
+	_check(walker.torso_owner == Walker.Side.LEFT and walker.feet[0].planted and not walker.feet[1].planted,
+		"the main scene starts with one planted foot")
+
+	var starting_sole := walker.feet[0].sole
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.RIGHT)
+	await _ticks(24)
+	_check(walker.lean == Vector2.ZERO and walker.feet[1].sole.x - walker.pelvis.x > 0.67
+		and walker.feet[0].sole.x < starting_sole.x - 0.045 and walker.velocity.x > 0.16,
+		"the gamepad's full free-leg sweep visibly extends the leg and loads the strap")
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
+	_pad_button(JOY_BUTTON_Y)
+	await _ticks(2)
+	var paused_on_choice := walker.pelvis
+	var paused_line := walker.line.points.duplicate()
+	await _ticks(12)
+	_check(chooser.visible and walker.pelvis == paused_on_choice and walker.line.points == paused_line,
+		"gamepad reset waits for a foot choice with the active run paused")
+	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
+	await _ticks(2)
+	_check(not chooser.visible and walker.feet[1].planted and not walker.feet[0].planted
+		and walker.torso_owner == Walker.Side.RIGHT and walker.feet[0].sole.x < walker.pelvis.x - 0.15
+		and is_equal_approx(walker.feet[1].station, walker.line.span / 3.0),
+		"RB starts on the right foot at the one-third position")
+	var right_lean := Vector2(0.20, 0.21)
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(-0.49, 0.0))
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, right_lean)
+	await _ticks(12)
+	_check(walker.lean.distance_to(right_lean * Walker.LEAN_LIMIT) < 0.002
+		and walker.feet[0].sole.x < walker.pelvis.x - 0.39,
+		"a right-foot start maps the torso to the right stick and the free leg to the left")
+
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
+	_pad_button(JOY_BUTTON_Y)
+	await _ticks(2)
+	var start_right := game.find_child("StartRight", true, false) as Button
+	_check(chooser.visible and start_right.has_focus(), "the chooser highlights the most recent starting foot")
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_A)
+	await _ticks(2)
+	_check(not chooser.visible and walker.feet[0].planted and not walker.feet[1].planted,
+		"the D-pad and confirm button can choose a left-foot start")
+
+	var hands: Array = game.get_node("Athlete").get("_hands")
+	var hand_distance := absf(hands[1].position.x)
+	var standing_height := walker.pelvis.y - walker.feet[0].sole.y
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_DPAD_DOWN)
+	_pad_button(JOY_BUTTON_DPAD_DOWN)
+	await _ticks(95)
+	_check(walker.hand_reach_index == 0 and absf(hands[1].position.x) < hand_distance - 0.18
+		and is_equal_approx(hands[0].position.x, -hands[1].position.x),
+		"D-pad left tucks both rendered hands toward the body")
+	_check(is_equal_approx(walker.resting_crouch(), 0.4) and is_equal_approx(walker.feet[0].flex, 0.4)
+		and is_equal_approx(walker.feet[1].flex, 0.4)
+		and walker.pelvis.y - walker.feet[0].sole.y < standing_height - 0.15,
+		"D-pad down sets both legs' trigger-free crouch and lowers the hips")
+	_check(is_equal_approx(walker.feet[1].sole.x - walker.pelvis.x, Walker.REST_WIDTH)
+		and absf(walker.feet[1].sole.z - walker.pelvis.z) < 0.015,
+		"changing the hand distance and crouch preserves the free leg's centered footprint")
+	for press in range(3):
+		_pad_button(JOY_BUTTON_DPAD_RIGHT)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	await _ticks(95)
+	_check(walker.hand_reach_index == 3 and absf(hands[1].position.x) > hand_distance + 0.06
+		and walker.resting_crouch() == 0.0 and walker.feet[0].flex == 0.0,
+		"D-pad right extends the hands and up brings the character back to standing")
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	await _ticks(2)
+	_pad_button(JOY_BUTTON_Y)
+	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	await _ticks(2)
+
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2(-0.385, 0.59))
+	await _ticks(17)
+	_check(absf(walker.feet[1].sole.x) < 0.03 and walker.feet[1].sole.z < walker.pelvis.z - 0.30,
+		"gamepad right stick aims the free foot across and along the strap")
+	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
+	await _ticks(2)
+	_check(walker.feet[1].planted and walker.torso_owner == Walker.Side.LEFT and walker.lean == Vector2.ZERO,
+		"RB plants the foot while the held right stick stays out of torso control")
+
+	var planting_z := walker.pelvis.z
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(0.12, 0.0))
+	await _ticks(44)
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
+	await _ticks(31)
+	_check(walker.feet[0].planted and walker.feet[1].planted and walker.lean == Vector2.ZERO
+		and walker.pelvis.z < planting_z - 0.15 and walker.feet[1].load > 190.0,
+		"after the gamepad plant, support brings the hips and load toward the new foot")
+
+	var left_command := Vector2(-0.22, 0.28)
+	var right_command := Vector2(0.31, 0.48)
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, left_command)
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, right_command)
+	await _ticks(2)
+	_check(walker.lean.distance_to(left_command * Walker.LEAN_LIMIT) < 0.002,
+		"with two feet planted the original stick alone sets the lean angle")
+	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	await _ticks(1)
+	await process_frame
+	_check(not walker.feet[0].planted and walker.torso_owner == Walker.Side.RIGHT
+		and walker.lean.distance_to(right_command * Walker.LEAN_LIMIT) < 0.002,
+		"lifting the original foot applies the other stick's angle immediately")
+
+	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
+	_pad_button(JOY_BUTTON_Y)
+	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	await _ticks(2)
+	_pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.75)
+	await _ticks(14)
+	_check(walker.feet[0].flex > 0.2 and walker.feet[1].flex == 0.0 and walker.lean == Vector2.ZERO,
+		"gamepad LT flexes the planted left leg independently")
+	_pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
+	_pad_axis(JOY_AXIS_TRIGGER_RIGHT, 0.75)
+	await _ticks(16)
+	_check(walker.feet[1].flex > 0.3 and walker.feet[0].flex < 0.01,
+		"gamepad RT flexes the free right leg independently")
+	_pad_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0)
+
+	_key_tap(KEY_Q)
+	await _ticks(2)
+	_check(walker.phase == Walker.Phase.FALLING and walker.torso_owner == Walker.Side.NONE,
+		"lifting the last foot releases support")
+	await _ticks(90)
+	_check(walker.phase == Walker.Phase.LANDED, "a fall reaches the ground")
+	_key_tap(KEY_R)
+	await _ticks(2)
+	_check(chooser.visible and walker.phase == Walker.Phase.LANDED, "keyboard reset opens the chooser after a fall")
+	_key_tap(KEY_ESCAPE)
+	await _ticks(2)
+	_check(not chooser.visible and walker.phase == Walker.Phase.LANDED, "cancel leaves the fallen run in place")
+	_key_tap(KEY_R)
+	_key_tap(KEY_Q)
+	await _ticks(2)
+	_check(not chooser.visible and walker.phase == Walker.Phase.BALANCING and walker.feet[0].planted
+		and not walker.feet[1].planted and walker.velocity.length() < 0.005
+		and is_equal_approx(walker.feet[0].station, walker.line.span / 3.0),
+		"Q chooses a left-foot start after keyboard reset")
+	_key_event(KEY_SHIFT, true)
+	_key_event(KEY_I, true)
+	_key_event(KEY_J, true)
+	await _ticks(18)
+	_key_tap(KEY_O)
+	await _ticks(2)
+	_check(walker.feet[1].planted, "the keyboard fine-tilt controls can reach and plant a foot")
+	_key_event(KEY_SHIFT, false)
+	_key_event(KEY_I, false)
+	_key_event(KEY_J, false)
+
+	var panel := game.find_child("DevSettings", true, false) as Control
+	var old_tension := walker.line.pretension
+	var old_hands := walker.hand_reach_index
+	var old_crouch := walker.crouch_index
+	_key_tap(KEY_P)
+	await _ticks(3)
+	var paused_pelvis := walker.pelvis
+	var paused_strap := walker.line.points.duplicate()
+	_key_tap(KEY_RIGHT)
+	_key_tap(KEY_RIGHT)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	_key_tap(KEY_Q)
+	await _ticks(15)
+	_check(panel.visible and walker.pelvis == paused_pelvis and walker.line.points == paused_strap
+		and walker.feet[0].planted and walker.feet[1].planted, "P opens dev settings and pauses gameplay inputs")
+	var test_tension := old_tension + ElasticLine.PRETENSION_STEP + 1000.0
+	_check(walker.line.pretension == test_tension and walker.line.pretension > 1800.0
+		and walker.hand_reach_index == old_hands and walker.crouch_index == old_crouch,
+		"Dev Settings jumps above 1,800 N without changing hands or crouch")
+	_pad_button(JOY_BUTTON_START)
+	await _ticks(12)
+	_check(not panel.visible and walker.line.points != paused_strap and walker.feet[1].planted,
+		"the controller resumes the live line with its new tension")
+	_pad_button(JOY_BUTTON_START)
+	await _ticks(2)
+	_check(panel.visible, "the controller can open dev settings")
+	_key_tap(KEY_ESCAPE)
+	_key_tap(KEY_R)
+	_key_tap(KEY_O)
+	await _ticks(2)
+	_check(not panel.visible and not chooser.visible and walker.feet[1].planted and not walker.feet[0].planted
+		and walker.line.pretension == test_tension
+		and is_equal_approx(walker.feet[1].station, walker.line.span / 3.0),
+		"O chooses a right-foot start at the selected tension")
+	game.queue_free()
+
+
+func _ticks(count: int) -> void:
+	for i in range(count):
+		await physics_frame
+
+
+func _pad_stick(axis_x: int, axis_y: int, value: Vector2) -> void:
+	var deadzone := Controls.STICK_DEADZONE
+	var raw := value.normalized() * lerpf(deadzone, 1.0, value.length())
+	_pad_axis(axis_x, raw.x)
+	_pad_axis(axis_y, -raw.y)
+
+
+func _pad_axis(axis: int, value: float) -> void:
+	var event := InputEventJoypadMotion.new()
+	event.device = TEST_PAD
+	event.axis = axis
+	event.axis_value = value
+	Input.parse_input_event(event)
+
+
+func _pad_button(button: int) -> void:
+	var event := InputEventJoypadButton.new()
+	event.device = TEST_PAD
+	event.button_index = button
+	event.pressed = true
+	Input.parse_input_event(event)
+	var release := event.duplicate() as InputEventJoypadButton
+	release.pressed = false
+	Input.parse_input_event(release)
+
+
+func _key_tap(key: int) -> void:
+	_key_event(key, true)
+	_key_event(key, false)
+
+
+func _key_event(key: int, pressed: bool) -> void:
+	var event := InputEventKey.new()
+	event.physical_keycode = key
+	event.keycode = key
+	event.pressed = pressed
+	Input.parse_input_event(event)
