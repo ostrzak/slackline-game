@@ -44,6 +44,10 @@ const FORE_AFT_DAMPING := 6.0
 const SINGLE_SUPPORT_ACCEL := 1.6
 const DOUBLE_SUPPORT_ACCEL := 4.3
 const NEW_FOOT_SHARE := 0.64
+const DETACH_ASSIST_TIME := 0.85
+const DETACH_SUPPORT_ACCEL := 8.5
+const DETACH_SUPPORT_STRENGTH := 0.90
+const DETACH_SUPPORT_REACH_BONUS := 0.25
 
 
 class Foot:
@@ -69,6 +73,7 @@ var fall_progress := 0.0
 
 var _resting_flex := 0.0
 var _fall_direction := Vector2.UP
+var _detach_assist_remaining := 0.0
 
 
 func _init(strap: ElasticLine) -> void:
@@ -85,6 +90,7 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	lean = Vector2.ZERO
 	velocity = Vector3.ZERO
 	_resting_flex = resting_crouch()
+	_detach_assist_remaining = 0.0
 
 	for foot in feet:
 		foot.planted = false
@@ -156,6 +162,7 @@ func step(
 	var weight_shift := _balance_shift()
 	for substep in range(SUBSTEPS):
 		_step_coupled_bodies(delta / SUBSTEPS, weight_shift)
+	_detach_assist_remaining = maxf(0.0, _detach_assist_remaining - delta)
 
 	var beyond_reach := false
 	for side in range(feet.size()):
@@ -203,6 +210,10 @@ func _toggle_feet(bumpers: int) -> void:
 			lifts |= bit
 		else:
 			_try_plant(side)
+
+	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
+		var single_lift := lifts == (1 << Side.LEFT) or lifts == (1 << Side.RIGHT)
+		_detach_assist_remaining = DETACH_ASSIST_TIME if single_lift else 0.0
 
 	for side in range(feet.size()):
 		if (lifts & (1 << side)) != 0:
@@ -294,19 +305,27 @@ func _apply_fore_aft_support(lean_shift: float) -> float:
 	var target_z := standing_z
 	var target_speed := line.velocity_at(standing.station).z
 	var max_accel := SINGLE_SUPPORT_ACCEL
+	var strength := FORE_AFT_SUPPORT
+	var reach_bonus := 0.0
 	if other.planted:
 		other_z = line.point_at(other.station).z
 		target_z = lerpf(standing_z, other_z, NEW_FOOT_SHARE) + lean_shift * 0.58
 		target_z = clampf(target_z, minf(standing_z, other_z), maxf(standing_z, other_z))
 		target_speed = lerpf(target_speed, line.velocity_at(other.station).z, NEW_FOOT_SHARE)
 		max_accel = DOUBLE_SUPPORT_ACCEL
+	elif _detach_assist_remaining > 0.0:
+		# Help the hips settle over the remaining foot before returning to normal support.
+		var assist := smoothstep(0.0, DETACH_ASSIST_TIME, _detach_assist_remaining)
+		max_accel = lerpf(max_accel, DETACH_SUPPORT_ACCEL, assist)
+		strength = lerpf(strength, DETACH_SUPPORT_STRENGTH, assist)
+		reach_bonus = DETACH_SUPPORT_REACH_BONUS * assist
 
 	# Support acts within reach, through the same planted feet that carry the load.
 	var outside := absf(pelvis.z - clampf(pelvis.z, minf(standing_z, other_z), maxf(standing_z, other_z)))
-	var within_reach := 1.0 - smoothstep(0.16, 0.42, outside)
+	var within_reach := 1.0 - smoothstep(0.16 + reach_bonus, 0.42 + reach_bonus, outside)
 	var supported := minf(1.0, load / (MASS * GRAVITY))
 	var request := (target_z - pelvis.z) * FORE_AFT_SPRING + (target_speed - velocity.z) * FORE_AFT_DAMPING
-	var accel := clampf(request, -max_accel, max_accel) * FORE_AFT_SUPPORT * within_reach * supported
+	var accel := clampf(request, -max_accel, max_accel) * strength * within_reach * supported
 	var brace := Vector3.BACK * (MASS * accel)
 	for foot in feet:
 		if foot.planted:

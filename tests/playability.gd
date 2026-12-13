@@ -37,8 +37,10 @@ func _run() -> void:
 	_test_balance_authority()
 	_test_manual_recovery()
 	_test_fore_aft_bracing()
-	_test_weight_transfer(1.0)
-	_test_weight_transfer(-1.0)
+	for direction in [1.0, -1.0]:
+		_test_weight_transfer(direction)
+		_test_detach_transfer(direction, true)
+		_test_detach_transfer(direction, false)
 	for starting_side in [Walker.Side.LEFT, Walker.Side.RIGHT]:
 		_test_walking(1.0, starting_side)
 		_test_walking(-1.0, starting_side)
@@ -302,6 +304,32 @@ func _test_weight_transfer(direction: float) -> void:
 	_check(neutral.phase == Walker.Phase.BALANCING and neutral.feet[0].planted and neutral.feet[1].planted
 		and neutral.pelvis.z >= near_limit and neutral.pelvis.z <= far_limit and absf(neutral.velocity.z) < 0.065,
 		"two planted feet can settle without forcing the player to take another step")
+
+
+func _test_detach_transfer(direction: float, lift_original: bool) -> void:
+	var walker := _walker()
+	_plant_next_foot(walker, Walker.Side.LEFT, direction)
+	# Lift early to continue the step, or lift the new foot after weight has shifted to it.
+	var transfer_ticks := 24 if lift_original else 150
+	for tick in range(transfer_ticks):
+		_step_with_roles(walker, Walker.Side.LEFT, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
+
+	var lifted_side := Walker.Side.LEFT if lift_original else Walker.Side.RIGHT
+	var remaining_side := 1 - lifted_side
+	var lifted := walker.feet[lifted_side]
+	var standing := walker.feet[remaining_side]
+	var started_off_center := lifted.planted and standing.planted and absf(walker.pelvis.z - standing.sole.z) > 0.20
+	_step_with_roles(walker, remaining_side, Vector2(_side_trim(walker), 0.0), Vector2.ZERO, 1 << lifted_side)
+	var lifted_immediately := not lifted.planted and standing.planted and walker.torso_owner == remaining_side
+	for tick in range(144):
+		_step_with_roles(walker, remaining_side, Vector2(_side_trim(walker), 0.0), Vector2.ZERO)
+
+	var planted_direction := "forward" if direction > 0.0 else "backward"
+	var lifted_foot := "original" if lift_original else "newly planted"
+	_check(started_off_center and lifted_immediately and walker.phase == Walker.Phase.BALANCING
+		and standing.planted and absf(walker.pelvis.z - standing.sole.z) < 0.05,
+		"lifting the %s foot after a %s plant settles the hips over the remaining foot with no fore-aft input"
+		% [lifted_foot, planted_direction])
 
 
 func _test_walking(direction: float, starting_side: int) -> void:
