@@ -9,6 +9,7 @@ var _ribbon := ImmediateMesh.new()
 var _webbing := StandardMaterial3D.new()
 var _strap: MeshInstance3D
 var _rail: MeshInstance3D
+var _catch_mark: MeshInstance3D
 
 
 func build(line: ElasticLine) -> void:
@@ -28,6 +29,11 @@ func build(line: ElasticLine) -> void:
 		self, Vector3(STRAP_HALF_WIDTH * 2.0, rail_depth, line.span),
 		Vector3(0.0, line.anchor_height - rail_depth * 0.5, 0.0), Geometry.material(Color("#a16b41"))
 	)
+	var catch_material := Geometry.material(Color("#55dfca"))
+	catch_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_catch_mark = Geometry.box(self, Vector3(STRAP_HALF_WIDTH * 3.6, 0.006, 0.14), Vector3.ZERO, catch_material)
+	_catch_mark.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_catch_mark.hide()
 	draw_line(line)
 
 
@@ -144,6 +150,15 @@ func draw_line(line: ElasticLine) -> void:
 		across_start = across_finish
 
 	_ribbon.surface_end()
+
+
+func show_catch(line: ElasticLine, station: float) -> void:
+	_catch_mark.visible = station >= 0.0
+	if _catch_mark.visible:
+		var forward := line.tangent_at(station)
+		var right := forward.cross(Vector3.UP).normalized()
+		var up := right.cross(forward).normalized()
+		_catch_mark.transform = Transform3D(Basis(right, up, -forward), line.point_at(station) + up * 0.007)
 
 
 func _across(line: ElasticLine, i: int) -> Vector3:

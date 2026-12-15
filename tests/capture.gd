@@ -56,7 +56,9 @@ func _run() -> void:
 		var first: Dictionary = full.frames.front()
 		var last: Dictionary = full.frames.back()
 		_check(last.tick - first.tick == full.frames.size() - 1 and last.feet.size() == 2
-			and last.has("pelvis_velocity_m_s") and last.input.has("left_stick") and last.has("postural_roll_rad"),
+			and last.has("pelvis_velocity_m_s") and last.input.has("left_stick") and last.has("postural_roll_rad")
+			and last.mode == "CLASSIC" and last.has("recovery") and last.feet[0].has("trigger_brace")
+			and last.has("jump_prepared") and last.has("brace_strength") and last.input.has("recover_pressed"),
 			"the last five seconds contain continuous physics ticks and balance diagnostics")
 	else:
 		_check(false, "a full recording contains five seconds of physics samples")

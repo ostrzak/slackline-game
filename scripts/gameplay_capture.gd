@@ -18,7 +18,8 @@ func duration() -> float:
 
 
 func record(
-	walker: Walker, left: Vector2, right: Vector2, left_trigger: float, right_trigger: float, bumpers: int
+	walker: Walker, left: Vector2, right: Vector2, left_trigger: float, right_trigger: float, bumpers: int,
+	recover_requested := false
 ) -> void:
 	_tick += 1
 	var feet: Array[Dictionary] = []
@@ -29,6 +30,8 @@ func record(
 			"sole_m": _xyz(foot.sole),
 			"load_n": foot.load,
 			"flex": foot.flex,
+			"trigger_brace": foot.brace,
+			"plant_buffer_s": foot.plant_request_time,
 			"pressure_point_m": _xyz(foot.pressure_point) if foot.planted else null,
 			"line_velocity_m_s": _xyz(walker.line.velocity_at(foot.station)) if foot.planted else null,
 			"feedback": foot.feedback if foot.feedback_time > 0.0 else ""
@@ -39,6 +42,10 @@ func record(
 		"tick": _tick,
 		"run": _run,
 		"support": "rail" if walker.line.rigid else "slackline",
+		"mode": Walker.Mode.keys()[walker.mode],
+		"jump_prepared": walker.jump_prepared,
+		"brace_strength": walker.brace_strength,
+		"recovery": Walker.Recovery.keys()[walker.recovery],
 		"tension_n": walker.line.pretension,
 		"line_midpoint_m": _xyz(walker.line.point_at(walker.line.span * 0.5)),
 		"line_midpoint_velocity_m_s": _xyz(walker.line.velocity_at(walker.line.span * 0.5)),
@@ -46,6 +53,7 @@ func record(
 		"torso_owner": Walker.Side.keys()[walker.torso_owner],
 		"pending_lift": Walker.Side.keys()[walker.pending_lift],
 		"postural_reflex_enabled": walker.postural_reflex_enabled,
+		"automatic_weight_transfer": walker.automatic_weight_transfer,
 		"postural_roll_rad": walker.postural_roll,
 		"transfer_pitch_rad": walker.transfer_pitch,
 		"pelvis_m": _xyz(walker.pelvis),
@@ -60,7 +68,8 @@ func record(
 			"right_stick": [right.x, right.y],
 			"left_trigger": left_trigger,
 			"right_trigger": right_trigger,
-			"lift_plant_buttons": bumpers
+			"lift_plant_buttons": bumpers,
+			"recover_pressed": recover_requested
 		}
 	})
 

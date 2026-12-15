@@ -34,7 +34,7 @@ var _starting_side := Walker.Side.LEFT
 
 func _ready() -> void:
 	line = ElasticLine.new(SPAN, ANCHOR_HEIGHT, pretension)
-	walker = Walker.new(line)
+	walker = Walker.new(line, Walker.Mode.CLASSIC)
 	_course.name = "Course"
 	add_child(_course)
 	_course.build(line)
@@ -46,8 +46,11 @@ func _ready() -> void:
 	_hud.build()
 	_hud.dev_settings_requested.connect(_toggle_dev_settings)
 	_hud.tension_changed.connect(line.set_pretension)
+	_hud.brace_strength_changed.connect(func(value: float) -> void: walker.brace_strength = value)
+	_hud.simulation_toggled.connect(_set_simulation_mode)
 	_hud.rigid_support_toggled.connect(_set_rigid_support)
 	_hud.postural_reflex_toggled.connect(func(enabled: bool) -> void: walker.postural_reflex_enabled = enabled)
+	_hud.weight_transfer_toggled.connect(func(enabled: bool) -> void: walker.automatic_weight_transfer = enabled)
 	_hud.capture_save_requested.connect(_open_capture_save)
 	_hud.camera_settings_requested.connect(_open_camera_settings)
 	_hud.camera_settings_closed.connect(_close_camera_settings)
@@ -104,12 +107,16 @@ func _input(event: InputEvent) -> void:
 		if event is InputEventJoypadButton and controls.bumpers in [1, 2]:
 			_hud.move_dev_focus(-1 if controls.bumpers == 1 else 1)
 			get_viewport().set_input_as_handled()
-		elif _hud.dev_tension_has_focus() and (controls.dpad_x != 0 or controls.dpad_y != 0):
-			_hud.adjust_dev_tension(controls.dpad_x, controls.dpad_y)
+		elif controls.dpad_y != 0:
+			_hud.move_dev_focus(-signi(controls.dpad_y))
+			get_viewport().set_input_as_handled()
+		elif controls.dpad_x != 0 and _hud.adjust_dev_slider(controls.dpad_x):
 			get_viewport().set_input_as_handled()
 		controls.clear_presses()
 	elif controls.reset_requested:
 		_open_start_choice()
+		get_viewport().set_input_as_handled()
+	elif controls.recover_requested:
 		get_viewport().set_input_as_handled()
 
 
@@ -118,7 +125,7 @@ func _toggle_dev_settings() -> void:
 	_set_menu(Menu.DEV_SETTINGS if opening else Menu.NONE)
 	if opening:
 		_hud.show_capture_status(capture.duration())
-	_hud.show_dev_settings(opening, line.pretension, line.rigid)
+	_hud.show_dev_settings(opening, walker)
 
 
 func _set_menu(menu: Menu) -> void:
@@ -128,7 +135,7 @@ func _set_menu(menu: Menu) -> void:
 
 func _open_camera_settings() -> void:
 	_set_menu(Menu.CAMERA_SETTINGS)
-	_hud.show_dev_settings(false, line.pretension, line.rigid)
+	_hud.show_dev_settings(false, walker)
 	_hud.show_camera_values(_camera.settings())
 	_hud.show_camera_settings(true)
 
@@ -136,12 +143,16 @@ func _open_camera_settings() -> void:
 func _close_camera_settings() -> void:
 	_set_menu(Menu.DEV_SETTINGS)
 	_hud.show_camera_settings(false)
-	_hud.show_dev_settings(true, line.pretension, line.rigid)
+	_hud.show_dev_settings(true, walker)
 
 
 func _reset_camera() -> void:
 	_camera.reset_view()
 	_hud.show_camera_values(_camera.settings())
+
+
+func _set_simulation_mode(enabled: bool) -> void:
+	walker.mode = Walker.Mode.SIMULATION if enabled else Walker.Mode.CLASSIC
 
 
 func _set_rigid_support(enabled: bool) -> void:
@@ -215,14 +226,15 @@ func _on_controller_changed(_device: int, _connected: bool) -> void:
 func _physics_process(delta: float) -> void:
 	if _menu != Menu.NONE:
 		return
-	walker.adjust_leg_spread(controls.dpad_x)
-	walker.adjust_crouch(-controls.dpad_y)
+	var torso_stick := 1 << walker.torso_owner
+	if controls.jump_prep_requested or (controls.stick_clicks & torso_stick) != 0:
+		walker.toggle_jump_prep()
 	var left := controls.stick(Walker.Side.LEFT)
 	var right := controls.stick(Walker.Side.RIGHT)
 	var left_trigger := controls.trigger(Walker.Side.LEFT)
 	var right_trigger := controls.trigger(Walker.Side.RIGHT)
-	walker.step(delta, left, right, left_trigger, right_trigger, controls.bumpers)
-	capture.record(walker, left, right, left_trigger, right_trigger, controls.bumpers)
+	walker.step(delta, left, right, left_trigger, right_trigger, controls.bumpers, controls.recover_requested)
+	capture.record(walker, left, right, left_trigger, right_trigger, controls.bumpers, controls.recover_requested)
 	controls.clear_presses()
 
 
@@ -230,5 +242,6 @@ func _process(delta: float) -> void:
 	_follow_z = lerpf(_follow_z, walker.pelvis.z, 1.0 - exp(-delta * 5.0))
 	_camera.follow(_follow_z)
 	_course.draw_line(line)
+	_course.show_catch(line, walker.catch_station())
 	_athlete.show_pose(walker)
 	_hud.show_state(walker, controls)

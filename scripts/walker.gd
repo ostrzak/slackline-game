@@ -4,6 +4,8 @@ const ElasticLine = preload("res://scripts/elastic_line.gd")
 
 enum Side { LEFT, RIGHT, NONE }
 enum Phase { BALANCING, FALLING, LANDED }
+enum Mode { CLASSIC, SIMULATION }
+enum Recovery { IDLE, WAITING, CORRECTING, SETTLED }
 
 const MASS := 58.0
 const GRAVITY := 9.81
@@ -28,6 +30,9 @@ const SWING_LEVER := 0.39
 const ONE_FOOT_TORSO_SCALE := 0.30
 const PLANT_HORIZONTAL := 0.097
 const PLANT_HEIGHT := 0.13
+const CLASSIC_PLANT_HORIZONTAL := 0.15
+const PLANT_BUFFER_TIME := 0.20
+const PLANT_APPROACH_HORIZONTAL := 0.28
 const MIN_STEP := 0.225
 const REST_WIDTH := 0.20
 const CROUCH_PRESETS := [0.0, 0.20, 0.40, 0.60, 0.80, 0.90]
@@ -51,6 +56,15 @@ const LIFT_MAX_RELATIVE_SPEED := 0.18
 const REFLEX_MAX_ACCEL := 1.6
 const REFLEX_RETURN_SPRING := 28.0
 const REFLEX_DAMPING := 9.0
+const CLASSIC_LATERAL_DAMPING := 18.0
+const TRIGGER_LATERAL_DAMPING := 300.0
+const BRACE_FORCE_SHARE := 0.32
+const MAX_BRACE_STRENGTH := 1.5
+const RECOVERY_RELEASE_TIME := 0.65
+const RECOVERY_INPUT_THRESHOLD := 0.06
+const RECOVERY_STICK_SPEED := 18.0
+const RECOVERY_BRACE := 0.22
+const RECOVERY_SETTLE_TIME := 0.30
 
 
 class Foot:
@@ -62,6 +76,8 @@ class Foot:
 	var pressure_point := Vector3.ZERO
 	var feedback := ""
 	var feedback_time := 0.0
+	var plant_request_time := 0.0
+	var brace := 0.0
 
 
 var line: ElasticLine
@@ -76,17 +92,37 @@ var leg_spread_index := 2
 var fall_progress := 0.0
 var pending_lift := Side.NONE
 var postural_reflex_enabled := true
+var automatic_weight_transfer := true
 var postural_roll := 0.0
 var transfer_pitch := 0.0
+var recovery := Recovery.IDLE
+var jump_prepared := false
+var brace_strength := 1.0
+var mode := Mode.SIMULATION:
+	set(value):
+		if mode == value:
+			return
+		mode = value
+		jump_prepared = false
+		_clear_recovery()
+		for foot in feet:
+			foot.plant_request_time = 0.0
+			foot.brace = 0.0
 
 var _resting_flex := 0.0
 var _resting_width := REST_WIDTH
 var _fall_direction := Vector2.UP
 var _postural_roll_speed := 0.0
+var _recovery_wait := 0.0
+var _recovery_still_time := 0.0
+var _recovery_stick := Vector2.ZERO
+var _recovery_brace := 0.0
+var _recovery_lift := Side.NONE
 
 
-func _init(strap: ElasticLine) -> void:
+func _init(strap: ElasticLine, handling := Mode.SIMULATION) -> void:
 	line = strap
+	mode = handling
 	reset()
 
 
@@ -104,6 +140,8 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	postural_roll = 0.0
 	_postural_roll_speed = 0.0
 	transfer_pitch = 0.0
+	jump_prepared = false
+	_clear_recovery()
 
 	for foot in feet:
 		foot.planted = false
@@ -112,6 +150,8 @@ func reset(starting_side: int = Side.LEFT) -> void:
 		foot.load = 0.0
 		foot.feedback = ""
 		foot.feedback_time = 0.0
+		foot.plant_request_time = 0.0
+		foot.brace = 0.0
 
 	var standing := feet[starting_side]
 	standing.planted = true
@@ -140,13 +180,24 @@ func leg_spread() -> float:
 	return LEG_SPREADS[leg_spread_index]
 
 
+func toggle_jump_prep() -> void:
+	if mode != Mode.CLASSIC or phase != Phase.BALANCING:
+		return
+	_clear_recovery()
+	jump_prepared = not jump_prepared
+	if jump_prepared:
+		for foot in feet:
+			foot.brace = 0.0
+
+
 func step(
 	delta: float,
 	left_stick: Vector2,
 	right_stick: Vector2,
 	left_trigger: float,
 	right_trigger: float,
-	bumpers: int
+	bumpers: int,
+	recover_requested := false
 ) -> void:
 	if phase != Phase.BALANCING:
 		_step_fall(delta)
@@ -154,10 +205,24 @@ func step(
 
 	for foot in feet:
 		foot.feedback_time = maxf(0.0, foot.feedback_time - delta)
+
+	var manual_input := (
+		maxf(left_stick.length(), right_stick.length()) > RECOVERY_INPUT_THRESHOLD
+		or maxf(left_trigger, right_trigger) > RECOVERY_INPUT_THRESHOLD
+	)
+	_update_recovery(delta, recover_requested, manual_input, bumpers != 0)
+	if recovery == Recovery.CORRECTING or recovery == Recovery.SETTLED:
+		var correction := _recovery_correction(delta)
+		var flex := _recovery_knee_flex(delta, correction.x)
+		left_stick = correction
+		right_stick = correction
+		left_trigger = flex if feet[Side.LEFT].planted else 0.0
+		right_trigger = flex if feet[Side.RIGHT].planted else 0.0
+
 	_resting_width = move_toward(_resting_width, leg_spread(), LEG_SPREAD_SPEED * delta)
 	_update_swing(Side.LEFT, left_stick, delta)
 	_update_swing(Side.RIGHT, right_stick, delta)
-	_toggle_feet(bumpers)
+	_toggle_feet(bumpers, delta)
 	_finish_weight_transfer()
 
 	if torso_owner == Side.NONE:
@@ -192,12 +257,20 @@ func step(
 			beyond_reach = beyond_reach or pelvis.y < foot.sole.y + MIN_HIP_CLEARANCE
 	if beyond_reach:
 		_begin_fall()
+	elif recovery == Recovery.CORRECTING:
+		_check_recovery_settled(delta)
 
 
 func _update_flex(foot: Foot, rest: float, trigger: float, delta: float) -> void:
 	# A planted leg lowers the body's weight over time.
 	var speed := PLANTED_FLEX_SPEED if foot.planted else FREE_FLEX_SPEED
 	foot.flex = move_toward(foot.flex, lerpf(rest, 1.0, trigger), speed * delta)
+	var brace_target := 0.0
+	if mode == Mode.CLASSIC and foot.planted and not jump_prepared:
+		# Recovery uses its tuned brace, independent of the player's trigger setting.
+		var strength := 1.0 if recovery >= Recovery.CORRECTING else brace_strength
+		brace_target = minf(1.0, trigger / 0.65) * strength
+	foot.brace = move_toward(foot.brace, brace_target, delta * 10.0)
 
 
 func _balance_shift() -> Vector3:
@@ -215,19 +288,20 @@ func _balance_shift() -> Vector3:
 	return torso_shift * ONE_FOOT_TORSO_SCALE + swing_shift
 
 
-func _toggle_feet(bumpers: int) -> void:
-	if bumpers == 0:
-		return
-
+func _toggle_feet(bumpers: int, delta: float) -> void:
 	var lifts := 0
 	for side in range(feet.size()):
 		var bit := 1 << side
-		if (bumpers & bit) == 0:
-			continue
-		if feet[side].planted:
-			lifts |= bit
-		else:
-			_try_plant(side)
+		var pressed := (bumpers & bit) != 0
+		var foot := feet[side]
+		if foot.planted:
+			if pressed:
+				lifts |= bit
+		elif pressed or foot.plant_request_time > 0.0:
+			_try_plant(side, delta)
+
+	if lifts == 0:
+		return
 
 	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
 		if lifts == (1 << Side.LEFT) or lifts == (1 << Side.RIGHT):
@@ -272,7 +346,8 @@ func _finish_weight_transfer() -> void:
 
 func _update_transfer_pitch(delta: float, stick_pitch: float) -> void:
 	var target_pitch := 0.0
-	if feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
+	var assist := automatic_weight_transfer or recovery == Recovery.CORRECTING
+	if assist and feet[Side.LEFT].planted and feet[Side.RIGHT].planted:
 		var standing_z := feet[torso_owner].sole.z
 		var other_z := feet[1 - torso_owner].sole.z
 		var target_z := lerpf(standing_z, other_z, NEW_FOOT_SHARE)
@@ -309,27 +384,141 @@ func _update_postural_reflex(delta: float) -> void:
 	postural_roll += _postural_roll_speed * delta
 
 
-func _try_plant(side: int) -> void:
+func _update_recovery(delta: float, requested: bool, manual_input: bool, pressed_bumper: bool) -> void:
+	if mode != Mode.CLASSIC:
+		return
+	if pressed_bumper:
+		_clear_recovery()
+		return
+
+	if requested and recovery == Recovery.IDLE:
+		recovery = Recovery.WAITING
+		_recovery_wait = RECOVERY_RELEASE_TIME
+
+	if recovery == Recovery.WAITING:
+		var supported := feet[0].load + feet[1].load > MASS * GRAVITY * 0.20
+		if not manual_input and supported:
+			_begin_recovery()
+		else:
+			_recovery_wait -= delta
+			if _recovery_wait <= 0.0:
+				_clear_recovery()
+	elif recovery != Recovery.IDLE and manual_input:
+		_clear_recovery()
+
+
+func _begin_recovery() -> void:
+	recovery = Recovery.CORRECTING
+	jump_prepared = false
+	for foot in feet:
+		foot.plant_request_time = 0.0
+		foot.feedback_time = 0.0
+	if feet[0].planted and feet[1].planted and pending_lift == Side.NONE:
+		# Use the usual weight transfer and lift checks to get back to one foot.
+		var other := 1 - torso_owner
+		pending_lift = torso_owner if feet[other].load > feet[torso_owner].load else other
+		_recovery_lift = pending_lift
+
+
+func _recovery_correction(delta: float) -> Vector2:
+	var standing := feet[torso_owner]
+	var other := feet[1 - torso_owner]
+	var support := standing.sole
+	var support_speed := line.velocity_at(standing.station)
+	var leverage := LEAN_LIMIT * 0.43
+	if other.planted:
+		var share := other.load / maxf(1.0, standing.load + other.load)
+		support = support.lerp(other.sole, share)
+		support_speed = support_speed.lerp(line.velocity_at(other.station), share)
+	else:
+		leverage = leverage * ONE_FOOT_TORSO_SCALE + Vector2(SWING_SIDE_REACH, SWING_FORWARD_REACH) * SWING_LEVER
+
+	# Recompute the same stick commands a player can give as the body and strap move.
+	var offset := pelvis - support
+	var sway_speed := velocity - support_speed * 0.35
+	var shift := -1.75 * Vector2(offset.x, -offset.z) - 0.46 * Vector2(sway_speed.x, -sway_speed.z)
+	if other.planted:
+		shift.y = 0.0
+	_recovery_stick = _recovery_stick.move_toward((shift / leverage).limit_length(), RECOVERY_STICK_SPEED * delta)
+	return _recovery_stick
+
+
+func _recovery_knee_flex(delta: float, sideways_input: float) -> float:
+	var target := RECOVERY_BRACE * smoothstep(0.08, 0.8, absf(sideways_input))
+	var rate := 0.85 if target > _recovery_brace else 0.19
+	_recovery_brace = move_toward(_recovery_brace, target, rate * delta)
+	var support_speed := line.velocity_at(feet[torso_owner].station)
+	var slip := absf(velocity.x - support_speed.x)
+	var arrest := 0.28 * smoothstep(0.30, 0.96, slip)
+	# Let the knee yield on the rebound and extend gently as the strap sinks.
+	return clampf(_recovery_brace + arrest + velocity.y * 0.09, 0.0, 0.48)
+
+
+func _check_recovery_settled(delta: float) -> void:
+	var standing := feet[torso_owner]
+	var other_side := 1 - torso_owner
+	var other := feet[other_side]
+	var offset := pelvis - standing.sole
+	var still := (
+		not other.planted and Vector2(offset.x, offset.z).length() < 0.004
+		and velocity.length() < 0.005 and lean.length() < 0.014
+		and absf(postural_roll) < 0.008 and absf(transfer_pitch) < 0.008
+		and absf(standing.flex - resting_crouch()) < 0.01
+		and other.sole.distance_to(_swing_target(other_side, Vector2.ZERO)) < 0.009
+	)
+	if still:
+		for node_speed in line.velocities:
+			if node_speed.length_squared() > 0.008 * 0.008:
+				still = false
+				break
+
+	# Closed-loop corrections taper to neutral and can hold the resting stance until
+	# the player moves again. No pose, velocity, contact or strap state is reset.
+	_recovery_still_time = _recovery_still_time + delta if still else 0.0
+	if _recovery_still_time >= RECOVERY_SETTLE_TIME:
+		recovery = Recovery.SETTLED
+
+
+func _clear_recovery() -> void:
+	if _recovery_lift != Side.NONE and pending_lift == _recovery_lift:
+		pending_lift = Side.NONE
+	recovery = Recovery.IDLE
+	_recovery_wait = 0.0
+	_recovery_still_time = 0.0
+	_recovery_stick = Vector2.ZERO
+	_recovery_brace = 0.0
+	_recovery_lift = Side.NONE
+
+
+func catch_station() -> float:
+	if mode != Mode.CLASSIC or phase != Phase.BALANCING or recovery != Recovery.IDLE or torso_owner == Side.NONE:
+		return -1.0
+	var side := 1 - torso_owner
+	var foot := feet[side]
+	if foot.planted:
+		return -1.0
+	var station := line.closest_station(foot.sole)
+	return station if _plant_rejection(side, station, line.point_at(station)).is_empty() else -1.0
+
+
+func _try_plant(side: int, delta: float) -> void:
 	var foot := feet[side]
 	var station := line.closest_station(foot.sole)
 	var contact := line.point_at(station)
 	var offset := foot.sole - contact
-
-	var reason := ""
-	if station < 0.19 or station > line.span - 0.19:
-		reason = "AT THE ANCHOR"
-	elif Vector2(offset.x, offset.z).length() > PLANT_HORIZONTAL:
-		reason = "MISSED THE LINE"
-	elif offset.y < -0.07 or offset.y > PLANT_HEIGHT:
-		reason = "FOOT HEIGHT"
-	elif hip_at(side).distance_to(contact + Vector3.UP * ANKLE_HEIGHT) > MAX_PLANTED_REACH - 0.025:
-		reason = "OUT OF REACH"
-	else:
-		var other := feet[1 - side]
-		if other.planted and absf(other.station - station) < MIN_STEP:
-			reason = "TOO CLOSE TO OTHER FOOT"
-
+	var reason := _plant_rejection(side, station, contact)
 	if not reason.is_empty():
+		if foot.plant_request_time > 0.0:
+			foot.plant_request_time = maxf(0.0, foot.plant_request_time - delta)
+			if foot.plant_request_time > 0.0:
+				return
+		elif (
+			mode == Mode.CLASSIC and Vector2(offset.x, offset.z).length() <= PLANT_APPROACH_HORIZONTAL
+			and offset.y >= -0.13 and offset.y <= PLANT_HEIGHT + 0.09
+		):
+			foot.plant_request_time = PLANT_BUFFER_TIME
+			foot.feedback_time = 0.0
+			return
 		foot.feedback = reason
 		foot.feedback_time = 0.75
 		return
@@ -338,6 +527,25 @@ func _try_plant(side: int) -> void:
 	foot.station = station
 	foot.sole = contact
 	foot.feedback_time = 0.0
+	foot.plant_request_time = 0.0
+
+
+func _plant_rejection(side: int, station: float, contact: Vector3) -> String:
+	var offset := feet[side].sole - contact
+	var horizontal := CLASSIC_PLANT_HORIZONTAL if mode == Mode.CLASSIC else PLANT_HORIZONTAL
+	if station < 0.19 or station > line.span - 0.19:
+		return "AT THE ANCHOR"
+	if Vector2(offset.x, offset.z).length() > horizontal:
+		return "MISSED THE LINE"
+	if offset.y < -0.07 or offset.y > PLANT_HEIGHT:
+		return "FOOT HEIGHT"
+	var ankle := contact + Vector3.UP * ANKLE_HEIGHT
+	if hip_at(side).distance_to(ankle) > MAX_PLANTED_REACH - 0.025:
+		return "OUT OF REACH"
+	var other := feet[1 - side]
+	if other.planted and absf(other.station - station) < MIN_STEP:
+		return "TOO CLOSE TO OTHER FOOT"
+	return ""
 
 
 func _step_coupled_bodies(delta: float, weight_shift: Vector3) -> void:
@@ -366,6 +574,13 @@ func _step_coupled_bodies(delta: float, weight_shift: Vector3) -> void:
 		brace.x *= 0.73
 		brace.z *= 0.73
 		var force := brace.normalized() * foot.load
+		if mode == Mode.CLASSIC:
+			# Dissipate lateral motion at the loaded contact, with the same reaction
+			# on the strap. Moving sideways together leaves the brace relaxed.
+			var slip_speed := velocity.x - line.velocity_at(pressure_station).x
+			var damping := CLASSIC_LATERAL_DAMPING + TRIGGER_LATERAL_DAMPING * foot.brace
+			var limit := foot.load * BRACE_FORCE_SHARE
+			force.x += clampf(-slip_speed * damping * foot.load / (MASS * GRAVITY), -limit, limit)
 		body_force += force
 		line.add_force(pressure_station, -force)
 	line.integrate(delta)
@@ -419,12 +634,16 @@ func _begin_fall() -> void:
 	phase = Phase.FALLING
 	torso_owner = Side.NONE
 	pending_lift = Side.NONE
+	jump_prepared = false
+	_clear_recovery()
 	var direction := Vector2(velocity.x, -velocity.z)
 	_fall_direction = direction.normalized() if direction.length() > 0.08 else Vector2.DOWN
 	for foot in feet:
 		foot.planted = false
 		foot.load = 0.0
 		foot.feedback_time = 0.0
+		foot.plant_request_time = 0.0
+		foot.brace = 0.0
 
 
 func _step_fall(delta: float) -> void:

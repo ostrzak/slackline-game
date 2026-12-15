@@ -8,8 +8,11 @@ const FollowCamera = preload("res://scripts/follow_camera.gd")
 
 signal dev_settings_requested
 signal tension_changed(value: float)
+signal brace_strength_changed(value: float)
+signal simulation_toggled(enabled: bool)
 signal rigid_support_toggled(enabled: bool)
 signal postural_reflex_toggled(enabled: bool)
+signal weight_transfer_toggled(enabled: bool)
 signal capture_save_requested
 signal camera_settings_requested
 signal camera_settings_closed
@@ -22,7 +25,6 @@ signal start_choice_cancelled
 const INK := Color("#edf7ed")
 const QUIET := Color("#aac4bd")
 const SURFACE := Color("#14262aee")
-const DEV_TENSION_JUMP := 1000.0
 
 var _foot_assignments: Array[Label] = []
 var _foot_prompts: Array[Label] = []
@@ -34,16 +36,20 @@ var _camera_sliders: Array[HSlider] = []
 var _camera_values: Array[Label] = []
 var _camera_reset: Button
 var _camera_back: Button
-var _presets: Label
+var _mode_label: Label
 var _fall: CenterContainer
 var _fall_hint: Label
 var _dev_button: Button
 var _dev_overlay: ColorRect
 var _dev_slider: HSlider
 var _dev_value: Label
+var _brace_slider: HSlider
+var _brace_value: Label
 var _dev_keys: Label
+var _simulation: CheckButton
 var _rigid_support: CheckButton
 var _postural_reflex: CheckButton
+var _weight_transfer: CheckButton
 var _save_capture: Button
 var _capture_status: Label
 var _dev_resume: Button
@@ -91,11 +97,11 @@ func build() -> void:
 	_add_foot(feet_row, 0)
 	_add_foot(feet_row, 1)
 	_spacer(feet_row)
-	var presets_panel := _panel(SURFACE, Color("#415a5b"), 12, 8)
-	presets_panel.size_flags_vertical = Control.SIZE_SHRINK_END
-	feet_row.add_child(presets_panel)
-	_presets = _label("", 15, INK)
-	presets_panel.add_child(_presets)
+	var mode_panel := _panel(SURFACE, Color("#415a5b"), 12, 8)
+	mode_panel.size_flags_vertical = Control.SIZE_SHRINK_END
+	feet_row.add_child(mode_panel)
+	_mode_label = _label("", 15, INK)
+	mode_panel.add_child(_mode_label)
 
 	var prompt_panel := _panel(SURFACE, Color("#415a5b"), 12, 6)
 	prompt_panel.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
@@ -134,6 +140,13 @@ func _build_dev_settings(root: Control) -> void:
 	var body := _modal_body(root, _dev_overlay, 432.0)
 	body.add_child(_label("Dev settings", 25, INK))
 
+	_simulation = CheckButton.new()
+	_simulation.name = "SimulationMode"
+	_simulation.text = "Simulation mode"
+	_simulation.add_theme_font_override("font", _type)
+	_simulation.toggled.connect(simulation_toggled.emit)
+	body.add_child(_simulation)
+
 	_rigid_support = CheckButton.new()
 	_rigid_support.name = "RigidSupport"
 	_rigid_support.text = "Rigid practice rail"
@@ -148,6 +161,13 @@ func _build_dev_settings(root: Control) -> void:
 	_postural_reflex.add_theme_font_override("font", _type)
 	_postural_reflex.toggled.connect(postural_reflex_toggled.emit)
 	body.add_child(_postural_reflex)
+
+	_weight_transfer = CheckButton.new()
+	_weight_transfer.name = "WeightTransfer"
+	_weight_transfer.text = "Automatic weight transfer"
+	_weight_transfer.add_theme_font_override("font", _type)
+	_weight_transfer.toggled.connect(weight_transfer_toggled.emit)
+	body.add_child(_weight_transfer)
 
 	var row := HBoxContainer.new()
 	body.add_child(row)
@@ -164,6 +184,21 @@ func _build_dev_settings(root: Control) -> void:
 	_dev_slider.custom_minimum_size.y = 25.0
 	_dev_slider.value_changed.connect(_on_dev_tension_changed)
 	body.add_child(_dev_slider)
+
+	row = HBoxContainer.new()
+	body.add_child(row)
+	row.add_child(_label("Classic brace strength", 17, INK))
+	_spacer(row)
+	_brace_value = _label("", 17, AthleteView.SIDE_COLORS[0])
+	row.add_child(_brace_value)
+
+	_brace_slider = HSlider.new()
+	_brace_slider.name = "BraceStrength"
+	_brace_slider.max_value = Walker.MAX_BRACE_STRENGTH
+	_brace_slider.step = 0.05
+	_brace_slider.custom_minimum_size.y = 25.0
+	_brace_slider.value_changed.connect(_on_brace_strength_changed)
+	body.add_child(_brace_slider)
 
 	_camera_button = _button("Camera…")
 	_camera_button.name = "CameraSettingsButton"
@@ -324,12 +359,17 @@ func confirm_start_choice() -> void:
 		start_choice_cancelled.emit()
 
 
-func show_dev_settings(open: bool, tension: float, rigid: bool) -> void:
+func show_dev_settings(open: bool, walker: Walker) -> void:
 	_dev_overlay.visible = open
 	if open:
-		_dev_slider.set_value_no_signal(tension)
-		_dev_value.text = "%d N" % roundi(tension)
+		var rigid := walker.line.rigid
+		_dev_slider.set_value_no_signal(walker.line.pretension)
+		_dev_value.text = "%d N" % roundi(walker.line.pretension)
+		_brace_slider.set_value_no_signal(walker.brace_strength)
+		_brace_value.text = "%d%%" % roundi(walker.brace_strength * 100.0)
+		_simulation.set_pressed_no_signal(walker.mode == Walker.Mode.SIMULATION)
 		_rigid_support.set_pressed_no_signal(rigid)
+		_weight_transfer.set_pressed_no_signal(walker.automatic_weight_transfer)
 		_dev_slider.editable = not rigid
 		if rigid:
 			_rigid_support.grab_focus()
@@ -348,9 +388,10 @@ func show_capture_status(seconds: float, message := "") -> void:
 
 
 func move_dev_focus(direction: int) -> void:
-	var choices: Array[Control] = [_rigid_support, _postural_reflex]
+	var choices: Array[Control] = [_simulation, _rigid_support, _postural_reflex, _weight_transfer]
 	if _dev_slider.editable:
 		choices.append(_dev_slider)
+	choices.append(_brace_slider)
 	choices.append(_camera_button)
 	if not _save_capture.disabled:
 		choices.append(_save_capture)
@@ -363,17 +404,24 @@ func _move_focus(choices: Array[Control], direction: int) -> void:
 	choices[posmod(current + direction, choices.size())].grab_focus()
 
 
-func dev_tension_has_focus() -> bool:
-	return _dev_slider.editable and _dev_slider.has_focus()
-
-
-func adjust_dev_tension(fine_steps: int, coarse_steps: int) -> void:
-	_dev_slider.value += _dev_slider.step * fine_steps + DEV_TENSION_JUMP * coarse_steps
+func adjust_dev_slider(steps: int) -> bool:
+	if _dev_slider.editable and _dev_slider.has_focus():
+		_dev_slider.value += _dev_slider.step * steps
+		return true
+	if _brace_slider.has_focus():
+		_brace_slider.value += _brace_slider.step * steps
+		return true
+	return false
 
 
 func _on_dev_tension_changed(value: float) -> void:
 	_dev_value.text = "%d N" % roundi(value)
 	tension_changed.emit(value)
+
+
+func _on_brace_strength_changed(value: float) -> void:
+	_brace_value.text = "%d%%" % roundi(value * 100.0)
+	brace_strength_changed.emit(value)
 
 
 func _on_rigid_support_toggled(enabled: bool) -> void:
@@ -406,11 +454,11 @@ func show_state(walker: Walker, controls: Controls) -> void:
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
 	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"
-	if walker.line.rigid:
-		_dev_keys.text = "Bumpers   Select" if pad else "Tab   Select"
-	else:
-		var tension_keys := "← → Fine    ↑ ↓ ±1,000 N"
-		_dev_keys.text = "%s\nBumpers   Select" % tension_keys if pad else tension_keys
+	_dev_keys.text = "↑ ↓ / Bumpers   Select" if pad else "↑ ↓ / Tab   Select"
+	if _brace_slider.has_focus():
+		_dev_keys.text = "← → Brace strength\n" + _dev_keys.text
+	elif not walker.line.rigid:
+		_dev_keys.text = "← → Slack tension\n" + _dev_keys.text
 	_foot_prompts[0].text = "L1 / LB" if pad else "Q"
 	_foot_prompts[1].text = "R1 / RB" if pad else "O"
 	_start_feet[0].text = "Left foot   %s" % _foot_prompts[0].text
@@ -424,7 +472,10 @@ func show_state(walker: Walker, controls: Controls) -> void:
 		elif walker.pending_lift == side:
 			assignment.text = "SHIFTING WEIGHT"
 		elif foot.planted:
-			assignment.text = "PLANTED  /  LEAN" if side == walker.torso_owner else "PLANTED"
+			var state := "BRACING" if foot.brace > 0.14 else "PLANTED"
+			assignment.text = state + "  /  LEAN" if side == walker.torso_owner else state
+		elif foot.plant_request_time > 0.0:
+			assignment.text = "PLANT QUEUED"
 		elif foot.feedback_time > 0.0:
 			assignment.text = foot.feedback
 		else:
@@ -432,18 +483,34 @@ func show_state(walker: Walker, controls: Controls) -> void:
 		var color := Color("#ffcb93") if foot.feedback_time > 0.0 else INK
 		assignment.add_theme_color_override("font_color", color)
 
-	var crouch := roundi(walker.resting_crouch() * 100.0)
-	_presets.text = "CROUCH  %d%%      LEG SPREAD  %d cm" % [crouch, roundi(walker.leg_spread() * 100.0)]
-	if walker.line.rigid:
-		_presets.text = "RIGID RAIL      " + _presets.text
-	if walker.pending_lift != Walker.Side.NONE:
-		_hint.text = "Shifting onto the other foot. Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
-	elif pad:
-		_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   Flex     D-pad   ↑↓ Crouch   ←→ Leg spread"
+	var mode := "Classic" if walker.mode == Walker.Mode.CLASSIC else "Simulation"
+	_mode_label.text = "Rail  ·  " + mode if walker.line.rigid else mode
+	if walker.jump_prepared:
+		_mode_label.text += "  ·  Jump prep"
+	if walker.recovery == Walker.Recovery.WAITING:
+		_hint.text = "Ready to recover. Release the sticks and triggers."
+	elif walker.recovery == Walker.Recovery.CORRECTING:
+		_hint.text = "Recovering balance… Move a stick to take over."
+	elif walker.recovery == Walker.Recovery.SETTLED:
+		_hint.text = "Balanced. Move when ready."
+	elif walker.pending_lift != Walker.Side.NONE:
+		_hint.text = "Shifting onto the other foot." if walker.automatic_weight_transfer else "Shift your weight onto the other foot."
+		_hint.text += " Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
 	else:
-		_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   Flex     ↑↓ Crouch   ←→ Leg spread     Shift   Fine tilt"
+		var bracing := walker.mode == Walker.Mode.CLASSIC and not walker.jump_prepared
+		var flex := "Flex / brace" if bracing else "Flex"
+		if pad:
+			_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   %s" % flex
+		else:
+			_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   %s     Shift   Fine tilt" % flex
+		if walker.mode == Walker.Mode.CLASSIC and walker.phase == Walker.Phase.BALANCING:
+			var stick_click := "L3" if walker.torso_owner == Walker.Side.LEFT else "R3"
+			var prep_key := stick_click if pad else "F"
+			var toggle := "Return to brace" if walker.jump_prepared else "Jump prep"
+			var recover := "✕ / A" if pad else "Space"
+			_hint.text += "\n%s   %s     %s   Recover" % [prep_key, toggle, recover]
 	_fall.visible = walker.phase == Walker.Phase.LANDED
-	_fall_hint.text = "%s   Try again" % reset
+	_fall_hint.text = _reset.text
 
 
 func _spacer(parent: BoxContainer) -> void:
