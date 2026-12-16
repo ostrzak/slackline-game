@@ -530,6 +530,8 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 
 	var mode := "Classic" if walker.mode == Walker.Mode.CLASSIC else "Simulation"
 	_mode_label.text = "Rail  ·  " + mode if walker.line.rigid else mode
+	if walker.heading < 0:
+		_mode_label.text += "  ·  Returning"
 	if walker.phase == Walker.Phase.AIRBORNE:
 		_mode_label.text += "  ·  In air"
 	elif walker.jump_prepared:
@@ -559,6 +561,8 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 			_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   %s" % flex
 		else:
 			_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   %s     Shift   Fine tilt" % flex
+		if walker.can_turn():
+			_hint.text += "     ← →   Turn"
 		if walker.jump_prepared:
 			_hint.text += "\nCrouch, then release on the rebound"
 		else:

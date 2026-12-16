@@ -19,9 +19,11 @@ func duration() -> float:
 
 func record(
 	walker: Walker, left: Vector2, right: Vector2, left_trigger: float, right_trigger: float, bumpers: int,
-	recover_requested := false
+	recover_requested := false, turn_presses: Array[int] = []
 ) -> void:
 	_tick += 1
+	var mapped_left := walker.map_stick(left)
+	var mapped_right := walker.map_stick(right)
 	var feet: Array[Dictionary] = []
 	for foot in walker.feet:
 		feet.append({
@@ -52,6 +54,11 @@ func record(
 		"line_midpoint_m": _xyz(walker.line.point_at(walker.line.span * 0.5)),
 		"line_midpoint_velocity_m_s": _xyz(walker.line.velocity_at(walker.line.span * 0.5)),
 		"phase": Walker.Phase.keys()[walker.phase],
+		"heading": walker.heading,
+		"body_relative_steering": true,
+		"stance": walker.stance,
+		"turn_direction": walker.turn_direction,
+		"turn_progress": walker.turn_progress,
 		"torso_owner": Walker.Side.keys()[walker.torso_owner],
 		"pending_lift": Walker.Side.keys()[walker.pending_lift],
 		"postural_reflex_enabled": walker.postural_reflex_enabled,
@@ -68,6 +75,9 @@ func record(
 		"input": {
 			"left_stick": [left.x, left.y],
 			"right_stick": [right.x, right.y],
+			"turn_presses": turn_presses.duplicate(),
+			"mapped_left_stick": [mapped_left.x, mapped_left.y],
+			"mapped_right_stick": [mapped_right.x, mapped_right.y],
 			"left_trigger": left_trigger,
 			"right_trigger": right_trigger,
 			"lift_plant_buttons": bumpers,

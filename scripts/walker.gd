@@ -19,7 +19,9 @@ const MAX_PUSH_LOAD := 2000.0
 const BOTH_FEET := 3
 const LANDING_CHORD_TIME := 0.085
 const IMPACT_TIME := 0.20
+const REBOUND_DAMPING := 480.0
 const LANDING_REACH_X := 0.16
+const LANDING_PRESSURE_OFFSET := 0.024
 const FREE_FLEX_SPEED := 4.5
 const LEG_STIFFNESS := 6600.0
 const LEG_DAMPING := 520.0
@@ -49,6 +51,7 @@ const HAND_REACH := 0.466
 const LEAN_LIMIT := Vector2(0.50, 0.52)
 const RIGID_LEAN_SPEED := 3.0
 const SUBSTEPS := 4
+const TURN_SECONDS := 0.20
 const SOLE_HALF_WIDTH := 0.041
 const HEEL_LEVER := 0.088
 const TOE_LEVER := 0.115
@@ -80,6 +83,7 @@ const RECOVERY_SETTLE_TIME := 0.30
 
 class Foot:
 	var planted := false
+	var support_heading := 1
 	var station := 0.0
 	var sole := Vector3.ZERO
 	var flex := 0.0
@@ -99,6 +103,13 @@ var feet: Array[Foot] = [Foot.new(), Foot.new()]
 var pelvis := Vector3.ZERO
 var velocity := Vector3.ZERO
 var torso_owner := Side.LEFT
+# Heading tracks the last anchor faced. Stance is relative to it (-1 left, 0 straight, 1 right).
+var heading := 1
+var stance := 0
+var facing := Basis.IDENTITY
+var turn_direction := 0
+var turn_progress := 0.0
+var _turn_queue: Array[int] = []
 var lean := Vector2.ZERO
 var phase := Phase.BALANCING
 var crouch_index := 0
@@ -122,6 +133,7 @@ var _takeoff_owner := Side.NONE
 var _push_time := 0.0
 var _air_time := 0.0
 var _landing_time := 0.0
+var _landing_roll := 0.0
 var _chord_time := 0.0
 var _last_bumper := 0
 var _tuck := 0.0
@@ -165,6 +177,12 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	line.reset(start_station, MASS * GRAVITY)
 	phase = Phase.BALANCING
 	torso_owner = starting_side
+	heading = 1
+	stance = 0
+	facing = Basis.IDENTITY
+	turn_direction = 0
+	turn_progress = 0.0
+	clear_turn_queue()
 	fall_progress = 0.0
 	lean = Vector2.ZERO
 	velocity = Vector3.ZERO
@@ -185,6 +203,7 @@ func reset(starting_side: int = Side.LEFT) -> void:
 
 	for foot in feet:
 		foot.planted = false
+		foot.support_heading = heading
 		foot.station = start_station
 		foot.flex = _resting_flex
 		foot.extension_speed = 0.0
@@ -202,6 +221,59 @@ func reset(starting_side: int = Side.LEFT) -> void:
 	pelvis = standing.sole + Vector3.UP * (_leg_reach(_resting_flex) - MASS * GRAVITY / LEG_STIFFNESS)
 	var other_side := 1 - starting_side
 	feet[other_side].sole = _swing_target(other_side, Vector2.ZERO)
+
+
+func map_stick(stick: Vector2) -> Vector2:
+	var world := facing * Vector3(stick.x, 0.0, -stick.y)
+	return Vector2(world.x, -world.z)
+
+
+func can_turn() -> bool:
+	return phase == Phase.BALANCING and feet[0].planted and feet[1].planted
+
+
+func request_turn(direction: int) -> void:
+	if can_turn() and direction in [-1, 1]:
+		_turn_queue.append(direction)
+
+
+func clear_turn_queue() -> void:
+	_turn_queue.clear()
+
+
+func _advance_turn(delta: float) -> void:
+	# Finish an accepted pivot, but never start a queued one after a lift.
+	if not can_turn():
+		clear_turn_queue()
+	if turn_direction == 0:
+		if _turn_queue.is_empty():
+			return
+		turn_direction = _turn_queue.pop_front()
+
+	# Rotate the resting pose without counting the sweep as a balance command.
+	var free := Side.NONE
+	var old_neutral := Vector3.ZERO
+	if phase == Phase.BALANCING and feet[0].planted != feet[1].planted:
+		free = Side.RIGHT if feet[0].planted else Side.LEFT
+		old_neutral = _swing_target(free, Vector2.ZERO)
+
+	turn_progress = minf(1.0, turn_progress + delta / TURN_SECONDS)
+	var quarter := stance + turn_direction * smoothstep(0.0, 1.0, turn_progress)
+	if heading < 0:
+		quarter += 2.0
+	# Interpolate a signed quarter, including across 0°, never the wrapped endpoints.
+	facing = Basis(Vector3.UP, -quarter * PI * 0.5)
+	if is_equal_approx(turn_progress, 1.0):
+		stance += turn_direction
+		if absi(stance) == 2:
+			heading = -heading
+			stance = 0
+		turn_direction = 0
+		turn_progress = 0.0
+		facing = Basis(facing.x.round(), Vector3.UP, facing.z.round())
+
+	if free != Side.NONE:
+		feet[free].sole += _swing_target(free, Vector2.ZERO) - old_neutral
 
 
 func adjust_crouch(change: int) -> void:
@@ -241,6 +313,10 @@ func step(
 	bumpers: int,
 	recover_requested := false
 ) -> void:
+	_advance_turn(delta)
+	# Recovery and forces always use world axes.
+	left_stick = map_stick(left_stick)
+	right_stick = map_stick(right_stick)
 	if phase in [Phase.FALLING, Phase.LANDED]:
 		_step_fall(delta)
 		return
@@ -327,12 +403,13 @@ func step(
 			var reach := hip_at(side) - ankle
 			var other := feet[1 - side]
 			if (
-				mode == Mode.CLASSIC and reach.z < 0.0 and other.planted and other.station > foot.station
+				mode == Mode.CLASSIC and heading * reach.z < 0.0 and other.planted
+				and heading * (other.station - foot.station) > 0.0
 				and other.load >= LIFT_MIN_LOAD
 			):
 				# Allow a little forward travel over the loaded foot while the rear foot is light.
 				var unload := 1.0 - smoothstep(0.0, MASS * GRAVITY * 0.10, foot.load)
-				reach.z = minf(0.0, reach.z + CLASSIC_TRAILING_REACH_GRACE * unload)
+				reach.z = heading * minf(0.0, heading * reach.z + CLASSIC_TRAILING_REACH_GRACE * unload)
 			beyond_reach = beyond_reach or reach.length() > MAX_PLANTED_REACH
 			beyond_reach = beyond_reach or pelvis.y < foot.sole.y + MIN_HIP_CLEARANCE
 	if beyond_reach:
@@ -358,10 +435,9 @@ func _try_takeoff(delta: float) -> bool:
 		if velocity.y > line.velocity_at(foot.station).y:
 			separating = true
 
-	# Finish an active push by folding the knees as the support unloads.
-	# A passive rebound must actually lose contact. Neither adds an impulse.
-	var push_off := _push_time > 0.0 and load < MASS * GRAVITY * 0.60 and velocity.y > 0.55
-	if not separating or not (push_off or (load <= 0.0 and velocity.y > 0.35)):
+	# Only a new push can release the feet. A passive rebound can briefly
+	# unload both shoes without starting another flight.
+	if _push_time <= 0.0 or not separating or load >= MASS * GRAVITY * 0.60 or velocity.y <= 0.55:
 		return false
 
 	phase = Phase.AIRBORNE
@@ -429,6 +505,13 @@ func _step_airborne(delta: float, left: Vector2, right: Vector2, lt: float, rt: 
 			torso_owner = 1 - torso_owner
 		phase = Phase.LANDING
 		_landing_time = IMPACT_TIME
+		# The first supporting hip loads the inside edge of the shoe. A
+		# two-foot catch spreads that pressure, and soft catches barely roll.
+		var foot := feet[torso_owner]
+		var closing_speed := line.velocity_at(foot.station).y - velocity.y
+		var impact := smoothstep(0.0, 2.5, closing_speed)
+		var centered := 1.0 - smoothstep(0.01, 0.07, absf(pelvis.x - foot.sole.x))
+		_landing_roll = -heading * side_sign(torso_owner) * LANDING_PRESSURE_OFFSET * impact * centered
 		_last_shift = _balance_shift()
 	elif pelvis.y < maxf(0.23, line.point_at(line.closest_station(pelvis)).y + MIN_HIP_CLEARANCE):
 		_begin_fall()
@@ -459,12 +542,15 @@ func _reach_for_landing(side: int, delta: float) -> void:
 	if landing_feet == BOTH_FEET and _takeoff_feet == BOTH_FEET:
 		offset = foot.takeoff_offset
 	elif landing_feet == BOTH_FEET:
-		offset = 0.18 if side == _takeoff_owner else -0.18
+		offset = heading * (0.18 if side == _takeoff_owner else -0.18)
 	var z := pelvis.z + offset - _landing_aim.y * 0.32
 	var station := line.station_at_z(z)
 	var contact := line.point_at(station)
-	var x := pelvis.x + _landing_aim.x * 0.24
-	x += clampf(contact.x - x, -LANDING_REACH_X, LANDING_REACH_X)
+	# Foot guidance follows the strap across a small miss, even if the
+	# player is still holding the aiming stick. It never moves the hips.
+	var lateral := contact.x - pelvis.x
+	var reach_x := LANDING_REACH_X + maxf(0.0, signf(lateral) * _landing_aim.x) * 0.24
+	var x := pelvis.x + clampf(lateral, -reach_x, reach_x)
 	# Tuck briefly to clear the rebounding webbing, then extend to the
 	# player's chosen flex. The sole must actually reach the moving surface.
 	var tuck := _tuck * (1.0 - smoothstep(0.10, 0.24, _air_time))
@@ -492,6 +578,7 @@ func _reach_for_landing(side: int, delta: float) -> void:
 	if hip_at(side).distance_to(contact + Vector3.UP * ANKLE_HEIGHT) > MAX_PLANTED_REACH:
 		return
 	foot.planted = true
+	foot.support_heading = heading
 	foot.station = station
 	foot.sole = contact
 
@@ -578,8 +665,8 @@ func _finish_weight_transfer() -> void:
 	var standing_side := 1 - pending_lift
 	var standing := feet[standing_side]
 	var load := lifting.load + standing.load
-	var offset := pelvis.z - standing.sole.z
-	var relative_speed := velocity.z - line.velocity_at(standing.station).z
+	var offset := heading * (pelvis.z - standing.sole.z)
+	var relative_speed := heading * (velocity.z - line.velocity_at(standing.station).z)
 	var projected_offset := offset + relative_speed * 0.25
 	if standing.load < maxf(LIFT_MIN_LOAD, load * LIFT_MIN_LOAD_SHARE) or absf(relative_speed) > LIFT_MAX_RELATIVE_SPEED:
 		return
@@ -777,6 +864,7 @@ func _try_plant(side: int, delta: float) -> void:
 		return
 
 	foot.planted = true
+	foot.support_heading = heading
 	foot.station = station
 	foot.sole = contact
 	foot.feedback_time = 0.0
@@ -820,7 +908,11 @@ func _load_legs(weight_shift: Vector3) -> float:
 		if phase == Phase.LANDING:
 			# Straight knees stiffen under deep compression. Flexing gives the
 			# impact more travel before that stiffer part of the spring engages.
-			load += LEG_STIFFNESS * maxf(0.0, compression - 0.10 - foot.flex * 0.25)
+			if travel_rate <= 0.0:
+				load += LEG_STIFFNESS * maxf(0.0, compression - 0.10 - foot.flex * 0.25)
+			else:
+				# Yield on the way back up without damping a fresh leg drive.
+				load -= REBOUND_DAMPING * travel_rate
 		foot.load = clampf(load, 0.0, max_load)
 
 	var left := feet[Side.LEFT]
@@ -857,11 +949,19 @@ func _step_coupled_bodies(delta: float, weight_shift: Vector3) -> void:
 		# Ankle tension moves pressure within the sole. Heel to toe has more
 		# leverage and damping than the narrow strip across the line.
 		var roll := leg.x * 0.79 + relative_velocity.x * 0.125 + weight_shift.x * 0.17
+		if phase == Phase.LANDING:
+			var edge := _landing_roll * smoothstep(0.0, IMPACT_TIME, _landing_time)
+			roll += edge * (0.55 if both else 1.0) * (1.0 - foot.flex * 0.75)
 		var pitch := leg.z * 1.13 + relative_velocity.z * 0.21 + weight_shift.z * 0.19
 		if both:
 			# One shared ankle correction avoids opposing toe and heel stops.
 			pitch = pelvis.z - support_z + relative_velocity.z * 0.04 + weight_shift.z * 0.19
-		var pressure_station := foot.station - clampf(pitch, -TOE_LEVER, HEEL_LEVER)
+		# Ease the asymmetric pressure limits as the shoe turns toward the other anchor.
+		var pressure := clampf(heading * pitch, -TOE_LEVER, HEEL_LEVER)
+		if turn_direction != 0 and turn_direction == stance:
+			var reversed := clampf(heading * pitch, -HEEL_LEVER, TOE_LEVER)
+			pressure = lerpf(pressure, reversed, smoothstep(0.0, 1.0, turn_progress))
+		var pressure_station := foot.station - heading * pressure
 		var pressure_point := line.point_at(pressure_station)
 		pressure_point.x += clampf(roll, -SOLE_HALF_WIDTH, SOLE_HALF_WIDTH)
 		foot.pressure_point = pressure_point
@@ -894,15 +994,16 @@ func _update_swing(side: int, stick: Vector2, delta: float) -> void:
 
 func _swing_target(side: int, stick: Vector2) -> Vector3:
 	var sweep := smoothstep(0.58, 1.0, absf(stick.x))
-	var horizontal := side_sign(side) * _resting_width + stick.x * SWING_SIDE_REACH
+	var neutral := facing.x * side_sign(side) * _resting_width
+	var horizontal := stick.x * SWING_SIDE_REACH
 	horizontal += signf(stick.x) * sweep * 0.16
 	var forward := stick.y * SWING_FORWARD_REACH
-	var foot := pelvis + Vector3(horizontal, 0.0, -forward)
+	var foot := pelvis + neutral + Vector3(horizontal, 0.0, -forward)
 	var strap := line.point_at(line.span * 0.5 - foot.z)
 	# Crouching lowers the hips. Extra trigger flex on the free leg lifts its shoe.
 	var tuck := maxf(0.0, feet[side].flex - _resting_flex)
 	foot.y = maxf(pelvis.y - 0.76 + 0.22 * tuck, strap.y + 0.060 + 0.19 * tuck) + sweep * 0.10
-	var hip := hip_at(side)
+	var hip := pelvis + facing.x * HIP_SPACING * side_sign(side)
 	var ankle := foot + Vector3.UP * ANKLE_HEIGHT
 	var reach := THIGH_LENGTH + SHIN_LENGTH - 0.014
 	return hip + (ankle - hip).limit_length(reach) - Vector3.UP * ANKLE_HEIGHT
@@ -913,7 +1014,9 @@ func _leg_reach(flex: float) -> float:
 
 
 func hip_at(side: int) -> Vector3:
-	return pelvis + Vector3.RIGHT * HIP_SPACING * side_sign(side)
+	# Keep the reach reference fixed for the lifetime of a loaded contact.
+	var direction := feet[side].support_heading if feet[side].planted else heading
+	return pelvis + Vector3.RIGHT * HIP_SPACING * side_sign(side) * direction
 
 
 func side_sign(side: int) -> float:
@@ -961,7 +1064,7 @@ func _step_fall(delta: float) -> void:
 		fall_progress = 1.0
 		phase = Phase.LANDED
 	for side in range(feet.size()):
-		var offset := Vector3(side_sign(side) * 0.21, -0.67, 0.18)
+		var offset := facing * Vector3(side_sign(side) * 0.21, -0.67, 0.18)
 		offset += Vector3(-_fall_direction.x, 0.0, _fall_direction.y) * fall_progress * 0.43
 		var loose_foot := pelvis + offset
 		loose_foot.y = maxf(loose_foot.y, 0.015)

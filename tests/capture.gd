@@ -31,7 +31,24 @@ func _run() -> void:
 	var full_clip := directory.path_join("full.json")
 	var paused_clip := directory.path_join("paused.json")
 
-	await _ticks(144)
+	_key_event(KEY_SHIFT, true)
+	_key_event(KEY_I, true)
+	_key_event(KEY_J, true)
+	await _ticks(18)
+	_key_tap(KEY_O)
+	await _ticks(2)
+	_key_event(KEY_SHIFT, false)
+	_key_event(KEY_I, false)
+	_key_event(KEY_J, false)
+	_key_tap(KEY_RIGHT)
+	_key_tap(KEY_RIGHT)
+	await _ticks(60)
+	_key_event(KEY_A, true)
+	_key_event(KEY_I, true)
+	await _ticks(3)
+	_key_event(KEY_A, false)
+	_key_event(KEY_I, false)
+	await _ticks(81)
 	_key_tap(KEY_P)
 	await _ticks(2)
 	var before: float = capture.duration()
@@ -48,6 +65,18 @@ func _run() -> void:
 	_check(saved is Dictionary and saved.get("schema_version") == 1
 		and saved.get("frames", []).size() == roundi(before * Engine.physics_ticks_per_second),
 		"the menu saves versioned JSON with the buffered samples")
+	if saved is Dictionary:
+		var pressed := false
+		var sideways := false
+		var reversed := false
+		for frame in saved.frames:
+			pressed = pressed or frame.input.turn_presses == [1.0, 1.0]
+			sideways = sideways or (frame.stance == 1 and frame.heading == 1
+				and frame.turn_direction == 1 and frame.turn_progress > 0.0)
+			reversed = reversed or (frame.heading == -1 and frame.stance == 0
+				and frame.input.left_stick[0] == -1 and frame.input.mapped_left_stick[0] == 1
+				and frame.input.right_stick[1] == 1 and frame.input.mapped_right_stick[1] == -1)
+		_check(pressed and sideways and reversed, "a reversal records ordered taps, pivot and both mapped inputs")
 
 	_key_tap(KEY_ESCAPE)
 	await _ticks(630)
@@ -82,19 +111,22 @@ func _run() -> void:
 
 
 func _ticks(count: int) -> void:
+	Input.flush_buffered_events()
 	for i in range(count):
 		await physics_frame
 
 
 func _key_tap(key: Key) -> void:
+	_key_event(key, true)
+	_key_event(key, false)
+
+
+func _key_event(key: Key, pressed: bool) -> void:
 	var event := InputEventKey.new()
 	event.keycode = key
 	event.physical_keycode = key
-	event.pressed = true
+	event.pressed = pressed
 	Input.parse_input_event(event)
-	var release := event.duplicate() as InputEventKey
-	release.pressed = false
-	Input.parse_input_event(release)
 
 
 func _check(condition: bool, message: String) -> void:

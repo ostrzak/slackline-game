@@ -65,28 +65,35 @@ func _build_shoe(accent: Material, sole: Material) -> Node3D:
 
 
 func show_pose(walker: Walker) -> void:
-	var torso := walker.torso_basis()
+	var torso := walker.torso_basis() * walker.facing
 	_body.transform = Transform3D(torso, walker.pelvis + Vector3.UP * 0.02)
 	_hips.position = walker.pelvis
+	# When the contacts are in reverse order, leave room for the legs to cross.
+	var across := walker.feet[1].sole - walker.feet[0].sole
+	var crossed := smoothstep(0.0, 0.24, -across.dot(walker.facing.x))
+	var twist := 0.60 * crossed * walker.facing.x.z * walker.heading
+	var hips := walker.facing * Basis(Vector3.UP, twist)
+	_hips.basis = hips.scaled_local(Vector3(0.40, 0.24, 0.268))
 	for side in range(2):
-		_show_leg(walker, side)
+		_show_leg(walker, side, hips, crossed)
 		_show_arm(walker.side_sign(side), side)
 
 
-func _show_leg(walker: Walker, side: int) -> void:
+func _show_leg(walker: Walker, side: int, hips: Basis, crossed: float) -> void:
 	var foot := walker.feet[side]
 	var shoe_basis := Basis.IDENTITY
 	if foot.planted:
 		var forward := walker.line.tangent_at(foot.station)
 		var right := forward.cross(Vector3.UP).normalized()
-		shoe_basis = Basis(right, right.cross(forward).normalized(), -forward)
+		shoe_basis = Basis(right, right.cross(forward).normalized(), -forward) * walker.facing
 	else:
-		shoe_basis = Basis(Vector3.RIGHT, -foot.flex * 0.23)
+		shoe_basis = walker.facing * Basis(Vector3.RIGHT, -foot.flex * 0.23)
 	_shoes[side].transform = Transform3D(shoe_basis, foot.sole)
 
-	var hip := walker.hip_at(side)
+	var hip := walker.pelvis + hips.x * Walker.HIP_SPACING * walker.side_sign(side)
 	var ankle := foot.sole + shoe_basis.y * Walker.ANKLE_HEIGHT
-	var knee_direction := Vector3.FORWARD.lerp(Vector3.UP, walker.fall_progress)
+	var pole := -hips.z + hips.x * walker.side_sign(side) * crossed * 0.55
+	var knee_direction := pole.lerp(Vector3.UP, walker.fall_progress)
 	var knee := _bend_joint(hip, ankle, Walker.THIGH_LENGTH, Walker.SHIN_LENGTH, knee_direction)
 	_knees[side].position = knee
 	Geometry.connect_ends(_thighs[side], hip, knee)

@@ -16,13 +16,14 @@ func _ready() -> void:
 	reset_view()
 
 
-func follow(follow_z: float) -> void:
+func follow(follow_z: float, facing: Basis) -> void:
+	# Keep the chosen orbit and look-ahead relative to the athlete throughout the pivot.
 	var yaw := deg_to_rad(_settings[Setting.YAW])
 	var pitch := deg_to_rad(_settings[Setting.PITCH])
-	var back := Vector3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
+	var back := facing * Vector3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch))
 	var right := Vector3.UP.cross(back).normalized()
 	var up := back.cross(right)
-	var center := Vector3(0.0, 1.29, follow_z - 0.34)
+	var center := Vector3(0.0, 1.29, follow_z) - facing.z * 0.34
 	center += right * _settings[Setting.PAN_X] + up * _settings[Setting.PAN_Y]
 	position = center + back * DEFAULT_OFFSET.length() / _settings[Setting.ZOOM]
 	look_at(center, Vector3.UP)

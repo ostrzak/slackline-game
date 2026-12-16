@@ -6,6 +6,7 @@ const TRIGGER_DEADZONE := 0.05
 var gamepad_prompts := false
 var bumpers := 0
 var dpad_x := 0
+var turn_presses: Array[int] = []
 var dpad_y := 0
 var reset_requested := false
 var jump_prep_requested := false
@@ -40,9 +41,9 @@ func _handle_key(key: int) -> void:
 		KEY_O:
 			bumpers |= 2
 		KEY_LEFT:
-			dpad_x -= 1
+			_horizontal_press(-1)
 		KEY_RIGHT:
-			dpad_x += 1
+			_horizontal_press(1)
 		KEY_UP:
 			dpad_y += 1
 		KEY_DOWN:
@@ -73,9 +74,9 @@ func _handle_button(button: int) -> void:
 		JOY_BUTTON_LEFT_STICK, JOY_BUTTON_RIGHT_STICK:
 			jump_prep_requested = true
 		JOY_BUTTON_DPAD_LEFT:
-			dpad_x -= 1
+			_horizontal_press(-1)
 		JOY_BUTTON_DPAD_RIGHT:
-			dpad_x += 1
+			_horizontal_press(1)
 		JOY_BUTTON_DPAD_UP:
 			dpad_y += 1
 		JOY_BUTTON_DPAD_DOWN:
@@ -87,6 +88,12 @@ func _handle_button(button: int) -> void:
 		JOY_BUTTON_A:
 			confirm_requested = true
 			recover_requested = true
+
+
+func _horizontal_press(direction: int) -> void:
+	# Menus use the net adjustment. Gameplay needs the order, even within a tick.
+	dpad_x += direction
+	turn_presses.append(direction)
 
 
 func refresh_device() -> void:
@@ -142,6 +149,7 @@ func _keys(left: int, right: int, back: int, forward: int) -> Vector2:
 func clear_presses() -> void:
 	bumpers = 0
 	dpad_x = 0
+	turn_presses.clear()
 	dpad_y = 0
 	reset_requested = false
 	jump_prep_requested = false

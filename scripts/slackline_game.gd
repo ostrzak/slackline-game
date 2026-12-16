@@ -33,7 +33,9 @@ var _starting_side := Walker.Side.LEFT
 
 func _ready() -> void:
 	line = ElasticLine.new(SPAN, ANCHOR_HEIGHT, pretension)
+	line.rigid = true
 	walker = Walker.new(line, Walker.Mode.CLASSIC)
+	walker.automatic_weight_transfer = false
 	_course.name = "Course"
 	add_child(_course)
 	_course.build(line)
@@ -67,7 +69,7 @@ func _ready() -> void:
 	add_child(_camera)
 	_camera.make_current()
 	_follow_z = walker.pelvis.z
-	_camera.follow(_follow_z)
+	_camera.follow(_follow_z, walker.facing)
 	Input.joy_connection_changed.connect(_on_controller_changed)
 	if DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_min_size(Vector2i(820, 460))
@@ -105,7 +107,7 @@ func _input(event: InputEvent) -> void:
 	elif controls.reset_requested:
 		_open_start_choice()
 		get_viewport().set_input_as_handled()
-	elif controls.recover_requested or controls.dpad_y != 0:
+	elif controls.recover_requested or controls.dpad_y != 0 or not controls.turn_presses.is_empty():
 		get_viewport().set_input_as_handled()
 
 
@@ -119,6 +121,7 @@ func _toggle_dev_settings() -> void:
 
 func _set_menu(menu: Menu) -> void:
 	_menu = menu
+	walker.clear_turn_queue()
 	controls.clear_presses()
 
 
@@ -226,6 +229,8 @@ func _physics_process(delta: float) -> void:
 	if _menu != Menu.NONE:
 		return
 	walker.adjust_crouch(-controls.dpad_y)
+	for direction in controls.turn_presses:
+		walker.request_turn(direction)
 	if controls.jump_prep_requested:
 		walker.toggle_jump_prep()
 	var left := controls.stick(Walker.Side.LEFT)
@@ -233,13 +238,14 @@ func _physics_process(delta: float) -> void:
 	var left_trigger := controls.trigger(Walker.Side.LEFT)
 	var right_trigger := controls.trigger(Walker.Side.RIGHT)
 	walker.step(delta, left, right, left_trigger, right_trigger, controls.bumpers, controls.recover_requested)
-	capture.record(walker, left, right, left_trigger, right_trigger, controls.bumpers, controls.recover_requested)
+	capture.record(walker, left, right, left_trigger, right_trigger, controls.bumpers,
+		controls.recover_requested, controls.turn_presses)
 	controls.clear_presses()
 
 
 func _process(delta: float) -> void:
 	_follow_z = lerpf(_follow_z, walker.pelvis.z, 1.0 - exp(-delta * 5.0))
-	_camera.follow(_follow_z)
+	_camera.follow(_follow_z, walker.facing)
 	_course.draw_line(line)
 	_course.show_catch(line, walker.catch_station())
 	_athlete.show_pose(walker)
