@@ -151,6 +151,15 @@ func tangent_at(station: float) -> Vector3:
 	return (point_at(station + 0.08) - point_at(station - 0.08)).normalized()
 
 
+func station_at_z(z: float) -> float:
+	# The material stations move along Z as the line stretches and rebounds.
+	for i in range(SEGMENTS):
+		if points[i + 1].z <= z:
+			var dz := maxf(0.00001, points[i].z - points[i + 1].z)
+			return (i + clampf((points[i].z - z) / dz, 0.0, 1.0)) * _spacing
+	return span
+
+
 func closest_station(point: Vector3) -> float:
 	var best_distance := INF
 	var nearest := 0.0

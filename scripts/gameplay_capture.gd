@@ -44,6 +44,8 @@ func record(
 		"support": "rail" if walker.line.rigid else "slackline",
 		"mode": Walker.Mode.keys()[walker.mode],
 		"jump_prepared": walker.jump_prepared,
+		"landing_feet": walker.landing_feet,
+		"manual_landing": walker.manual_landing,
 		"brace_strength": walker.brace_strength,
 		"recovery": Walker.Recovery.keys()[walker.recovery],
 		"tension_n": walker.line.pretension,

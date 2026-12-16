@@ -25,7 +25,6 @@ var capture := GameplayCapture.new()
 var _course := CourseView.new()
 var _athlete := AthleteView.new()
 var _hud := GameHud.new()
-var _save_dialog := FileDialog.new()
 var _camera := FollowCamera.new()
 var _follow_z := 0.0
 var _menu := Menu.NONE
@@ -51,7 +50,7 @@ func _ready() -> void:
 	_hud.rigid_support_toggled.connect(_set_rigid_support)
 	_hud.postural_reflex_toggled.connect(func(enabled: bool) -> void: walker.postural_reflex_enabled = enabled)
 	_hud.weight_transfer_toggled.connect(func(enabled: bool) -> void: walker.automatic_weight_transfer = enabled)
-	_hud.capture_save_requested.connect(_open_capture_save)
+	_hud.capture_save_requested.connect(_save_capture)
 	_hud.camera_settings_requested.connect(_open_camera_settings)
 	_hud.camera_settings_closed.connect(_close_camera_settings)
 	_hud.camera_adjusted.connect(_camera.set_adjustment)
@@ -59,16 +58,6 @@ func _ready() -> void:
 	_hud.reset_requested.connect(_open_start_choice)
 	_hud.start_foot_selected.connect(_reset_on)
 	_hud.start_choice_cancelled.connect(_close_start_choice)
-	_save_dialog.name = "CaptureSaveDialog"
-	_save_dialog.title = "Save balance data"
-	_save_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	_save_dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE
-	_save_dialog.filters = PackedStringArray(["*.json ; Balance data"])
-	_save_dialog.file_selected.connect(_save_capture_to)
-	add_child(_save_dialog)
-	var documents := OS.get_system_dir(OS.SYSTEM_DIR_DOCUMENTS)
-	_save_dialog.current_dir = documents if DirAccess.dir_exists_absolute(documents) else OS.get_user_data_dir()
-
 	_camera.name = "FollowCamera"
 	_camera.fov = 49.0
 	_camera.near = 0.06
@@ -85,8 +74,6 @@ func _ready() -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if _save_dialog.visible:
-		return
 	controls.handle(event)
 	if _menu == Menu.START_FOOT:
 		_handle_start_choice(event)
@@ -107,6 +94,8 @@ func _input(event: InputEvent) -> void:
 		if event is InputEventJoypadButton and controls.bumpers in [1, 2]:
 			_hud.move_dev_focus(-1 if controls.bumpers == 1 else 1)
 			get_viewport().set_input_as_handled()
+		elif event is InputEventJoypadButton and controls.confirm_requested and _hud.confirm_dev_selection():
+			get_viewport().set_input_as_handled()
 		elif controls.dpad_y != 0:
 			_hud.move_dev_focus(-signi(controls.dpad_y))
 			get_viewport().set_input_as_handled()
@@ -116,7 +105,7 @@ func _input(event: InputEvent) -> void:
 	elif controls.reset_requested:
 		_open_start_choice()
 		get_viewport().set_input_as_handled()
-	elif controls.recover_requested:
+	elif controls.recover_requested or controls.dpad_y != 0:
 		get_viewport().set_input_as_handled()
 
 
@@ -164,20 +153,30 @@ func _set_rigid_support(enabled: bool) -> void:
 	_follow_z = walker.pelvis.z
 
 
-func _open_capture_save() -> void:
-	if _menu != Menu.DEV_SETTINGS or capture.duration() <= 0.0:
+func _capture_directory() -> String:
+	if OS.has_feature("editor"):
+		return ProjectSettings.globalize_path("res://captures")
+	var executable_dir := OS.get_executable_path().get_base_dir()
+	for directory: String in [executable_dir, executable_dir.get_base_dir()]:
+		if FileAccess.file_exists(directory.path_join("project.godot")):
+			return directory.path_join("captures")
+	return OS.get_user_data_dir().path_join("captures")
+
+
+func _save_capture() -> void:
+	var seconds := capture.duration()
+	if _menu != Menu.DEV_SETTINGS or seconds <= 0.0:
 		return
+	var directory := _capture_directory()
 	var stamp := Time.get_datetime_string_from_system().replace(":", "-")
-	_save_dialog.current_file = "Slackline-balance-%s.json" % stamp
-	_save_dialog.popup_centered_ratio(0.75)
-
-
-func _save_capture_to(path: String) -> void:
-	var error := capture.save(path)
-	var message := "Saved %s" % path.get_file()
+	var filename := "Slackline-balance-%s-%d-%d.json" % [stamp, OS.get_process_id(), Time.get_ticks_usec()]
+	var error := DirAccess.make_dir_recursive_absolute(directory)
+	if error == OK or error == ERR_ALREADY_EXISTS:
+		error = capture.save(directory.path_join(filename))
+	var message := "Saved %s/%s" % [directory.get_file(), filename]
 	if error != OK:
 		message = "Could not save the capture (%s)." % error_string(error)
-	_hud.show_capture_status(capture.duration(), message)
+	_hud.show_capture_status(seconds, message)
 
 
 func _open_start_choice() -> void:
@@ -226,8 +225,8 @@ func _on_controller_changed(_device: int, _connected: bool) -> void:
 func _physics_process(delta: float) -> void:
 	if _menu != Menu.NONE:
 		return
-	var torso_stick := 1 << walker.torso_owner
-	if controls.jump_prep_requested or (controls.stick_clicks & torso_stick) != 0:
+	walker.adjust_crouch(-controls.dpad_y)
+	if controls.jump_prep_requested:
 		walker.toggle_jump_prep()
 	var left := controls.stick(Walker.Side.LEFT)
 	var right := controls.stick(Walker.Side.RIGHT)
@@ -244,4 +243,4 @@ func _process(delta: float) -> void:
 	_course.draw_line(line)
 	_course.show_catch(line, walker.catch_station())
 	_athlete.show_pose(walker)
-	_hud.show_state(walker, controls)
+	_hud.show_state(walker, controls, _camera)

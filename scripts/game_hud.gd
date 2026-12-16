@@ -26,6 +26,27 @@ const INK := Color("#edf7ed")
 const QUIET := Color("#aac4bd")
 const SURFACE := Color("#14262aee")
 
+
+class BalanceDot extends Node2D:
+	const OUTLINE := Color("#101b23")
+	const GRAVITY_COLOR := Color("#ff334d")
+
+	func show_balance(walker: Walker, camera: Camera3D, enabled: bool) -> void:
+		if not enabled or walker.phase == Walker.Phase.AIRBORNE or walker.torso_owner == Walker.Side.NONE:
+			hide()
+			return
+		var center := walker.balance_center()
+		center.y = walker.feet[walker.torso_owner].sole.y
+		visible = not camera.is_position_behind(center)
+		if visible:
+			position = camera.unproject_position(center)
+
+	func _draw() -> void:
+		draw_circle(Vector2.ZERO, 6.0, OUTLINE, true, -1.0, true)
+		draw_circle(Vector2.ZERO, 4.5, GRAVITY_COLOR, true, -1.0, true)
+
+
+var _balance_dot := BalanceDot.new()
 var _foot_assignments: Array[Label] = []
 var _foot_prompts: Array[Label] = []
 var _reset: Button
@@ -45,6 +66,7 @@ var _dev_slider: HSlider
 var _dev_value: Label
 var _brace_slider: HSlider
 var _brace_value: Label
+var _balance_dot_toggle: CheckButton
 var _dev_keys: Label
 var _simulation: CheckButton
 var _rigid_support: CheckButton
@@ -65,6 +87,7 @@ func build() -> void:
 	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(root)
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	root.add_child(_balance_dot)
 
 	var margin := MarginContainer.new()
 	root.add_child(margin)
@@ -169,6 +192,13 @@ func _build_dev_settings(root: Control) -> void:
 	_weight_transfer.toggled.connect(weight_transfer_toggled.emit)
 	body.add_child(_weight_transfer)
 
+	_balance_dot_toggle = CheckButton.new()
+	_balance_dot_toggle.name = "BalanceDotToggle"
+	_balance_dot_toggle.text = "Center of gravity dot"
+	_balance_dot_toggle.button_pressed = true
+	_balance_dot_toggle.add_theme_font_override("font", _type)
+	body.add_child(_balance_dot_toggle)
+
 	var row := HBoxContainer.new()
 	body.add_child(row)
 	row.add_child(_label("Slack tension", 17, INK))
@@ -206,7 +236,7 @@ func _build_dev_settings(root: Control) -> void:
 	_camera_button.pressed.connect(camera_settings_requested.emit)
 	body.add_child(_camera_button)
 
-	_save_capture = _button("Save balance data…")
+	_save_capture = _button("Save balance data")
 	_save_capture.name = "SaveCapture"
 	_save_capture.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	_save_capture.pressed.connect(capture_save_requested.emit)
@@ -388,7 +418,7 @@ func show_capture_status(seconds: float, message := "") -> void:
 
 
 func move_dev_focus(direction: int) -> void:
-	var choices: Array[Control] = [_simulation, _rigid_support, _postural_reflex, _weight_transfer]
+	var choices: Array[Control] = [_simulation, _rigid_support, _postural_reflex, _weight_transfer, _balance_dot_toggle]
 	if _dev_slider.editable:
 		choices.append(_dev_slider)
 	choices.append(_brace_slider)
@@ -397,6 +427,16 @@ func move_dev_focus(direction: int) -> void:
 		choices.append(_save_capture)
 	choices.append(_dev_resume)
 	_move_focus(choices, direction)
+
+
+func confirm_dev_selection() -> bool:
+	var button := get_viewport().gui_get_focus_owner() as BaseButton
+	if button == null or button.disabled or not _dev_overlay.is_ancestor_of(button):
+		return false
+	if button.toggle_mode:
+		button.button_pressed = not button.button_pressed
+	button.pressed.emit()
+	return true
 
 
 func _move_focus(choices: Array[Control], direction: int) -> void:
@@ -449,7 +489,8 @@ func _add_foot(row: HBoxContainer, side: int) -> void:
 	_foot_assignments.append(assignment)
 
 
-func show_state(walker: Walker, controls: Controls) -> void:
+func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
+	_balance_dot.show_balance(walker, camera, _balance_dot_toggle.button_pressed)
 	var pad := controls.gamepad_prompts
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
@@ -467,7 +508,11 @@ func show_state(walker: Walker, controls: Controls) -> void:
 	for side in range(walker.feet.size()):
 		var foot := walker.feet[side]
 		var assignment := _foot_assignments[side]
-		if walker.phase != Walker.Phase.BALANCING:
+		if walker.phase == Walker.Phase.AIRBORNE:
+			var selected := (walker.landing_feet & (1 << side)) != 0
+			assignment.text = "LAND" if selected else "FREE"
+			assignment.text += "  /  LEAN" if side == walker.torso_owner else "  /  AIM"
+		elif walker.torso_owner == Walker.Side.NONE:
 			assignment.text = "FREE"
 		elif walker.pending_lift == side:
 			assignment.text = "SHIFTING WEIGHT"
@@ -485,17 +530,28 @@ func show_state(walker: Walker, controls: Controls) -> void:
 
 	var mode := "Classic" if walker.mode == Walker.Mode.CLASSIC else "Simulation"
 	_mode_label.text = "Rail  ·  " + mode if walker.line.rigid else mode
-	if walker.jump_prepared:
+	if walker.phase == Walker.Phase.AIRBORNE:
+		_mode_label.text += "  ·  In air"
+	elif walker.jump_prepared:
 		_mode_label.text += "  ·  Jump prep"
-	if walker.recovery == Walker.Recovery.WAITING:
+	if walker.manual_landing and walker.phase != Walker.Phase.AIRBORNE:
+		_mode_label.text += "  ·  Manual"
+	_mode_label.text += "  ·  Knee flex %d%%" % roundi(walker.resting_crouch() * 100.0)
+	if walker.phase == Walker.Phase.AIRBORNE:
+		var keys := "L1 / R1" if pad else "Q / O"
+		var aim := "Right stick" if pad else "IJKL"
+		if walker.torso_owner == Walker.Side.RIGHT:
+			aim = "Left stick" if pad else "WASD"
+		_hint.text = "%s   Choose landing foot     Both   Land on two feet" % keys
+		_hint.text += "\nNo press   Keep stance     %s   Aim feet" % aim
+	elif walker.recovery == Walker.Recovery.WAITING:
 		_hint.text = "Ready to recover. Release the sticks and triggers."
 	elif walker.recovery == Walker.Recovery.CORRECTING:
 		_hint.text = "Recovering balance… Move a stick to take over."
 	elif walker.recovery == Walker.Recovery.SETTLED:
 		_hint.text = "Balanced. Move when ready."
 	elif walker.pending_lift != Walker.Side.NONE:
-		_hint.text = "Shifting onto the other foot." if walker.automatic_weight_transfer else "Shift your weight onto the other foot."
-		_hint.text += " Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
+		_hint.text = "Shifting onto the other foot. Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
 	else:
 		var bracing := walker.mode == Walker.Mode.CLASSIC and not walker.jump_prepared
 		var flex := "Flex / brace" if bracing else "Flex"
@@ -503,12 +559,15 @@ func show_state(walker: Walker, controls: Controls) -> void:
 			_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   %s" % flex
 		else:
 			_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   %s     Shift   Fine tilt" % flex
-		if walker.mode == Walker.Mode.CLASSIC and walker.phase == Walker.Phase.BALANCING:
-			var stick_click := "L3" if walker.torso_owner == Walker.Side.LEFT else "R3"
-			var prep_key := stick_click if pad else "F"
+		if walker.jump_prepared:
+			_hint.text += "\nCrouch, then release on the rebound"
+		else:
+			_hint.text += "\nD-pad ↑ ↓   Knee flex" if pad else "\n↑ ↓   Knee flex"
+		if walker.mode == Walker.Mode.CLASSIC and walker.torso_owner != Walker.Side.NONE:
+			var prep_key := "L3 / R3" if pad else "F"
 			var toggle := "Return to brace" if walker.jump_prepared else "Jump prep"
 			var recover := "✕ / A" if pad else "Space"
-			_hint.text += "\n%s   %s     %s   Recover" % [prep_key, toggle, recover]
+			_hint.text += "     %s   %s     %s   Recover" % [prep_key, toggle, recover]
 	_fall.visible = walker.phase == Walker.Phase.LANDED
 	_fall_hint.text = _reset.text
 

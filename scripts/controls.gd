@@ -5,7 +5,6 @@ const TRIGGER_DEADZONE := 0.05
 
 var gamepad_prompts := false
 var bumpers := 0
-var stick_clicks := 0
 var dpad_x := 0
 var dpad_y := 0
 var reset_requested := false
@@ -71,10 +70,8 @@ func _handle_button(button: int) -> void:
 			bumpers |= 1
 		JOY_BUTTON_RIGHT_SHOULDER:
 			bumpers |= 2
-		JOY_BUTTON_LEFT_STICK:
-			stick_clicks |= 1
-		JOY_BUTTON_RIGHT_STICK:
-			stick_clicks |= 2
+		JOY_BUTTON_LEFT_STICK, JOY_BUTTON_RIGHT_STICK:
+			jump_prep_requested = true
 		JOY_BUTTON_DPAD_LEFT:
 			dpad_x -= 1
 		JOY_BUTTON_DPAD_RIGHT:
@@ -144,7 +141,6 @@ func _keys(left: int, right: int, back: int, forward: int) -> Vector2:
 
 func clear_presses() -> void:
 	bumpers = 0
-	stick_clicks = 0
 	dpad_x = 0
 	dpad_y = 0
 	reset_requested = false

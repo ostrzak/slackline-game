@@ -1,6 +1,14 @@
 extends SceneTree
 
-const Game = preload("res://main.tscn")
+const SlacklineGame = preload("res://scripts/slackline_game.gd")
+
+
+class CaptureTestGame extends SlacklineGame:
+	var test_directory := ""
+
+	func _capture_directory() -> String:
+		return test_directory if not test_directory.is_empty() else super._capture_directory()
+
 
 var _failures := 0
 
@@ -10,16 +18,16 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	var game := Game.instantiate()
+	var game := CaptureTestGame.new()
+	_check(game._capture_directory() == ProjectSettings.globalize_path("res://captures"),
+		"project runs save to the project captures folder")
+	var directory := OS.get_user_data_dir().path_join("capture-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
+	game.test_directory = directory
 	root.add_child(game)
 	var capture = game.capture
-	var dialog := game.get_node("CaptureSaveDialog") as FileDialog
 	var dev_panel := game.find_child("DevSettings", true, false) as Control
 	var reset_panel := game.find_child("StartFootChoice", true, false) as Control
 	var save_button := dev_panel.find_child("SaveCapture", true, false) as Button
-	var directory := OS.get_user_data_dir().path_join("capture-test-%d-%d" % [OS.get_process_id(), Time.get_ticks_usec()])
-	DirAccess.make_dir_absolute(directory)
-	var menu_clip := directory.path_join("menu.json")
 	var full_clip := directory.path_join("full.json")
 	var paused_clip := directory.path_join("paused.json")
 
@@ -32,17 +40,14 @@ func _run() -> void:
 	_check(capture.duration() == before, "Dev settings freezes the sample buffer")
 
 	save_button.pressed.emit()
-	await _ticks(4)
-	_check(dialog.visible and capture.duration() == before, "the save dialog opens while capture remains paused")
-	dialog.current_path = menu_clip
-	dialog.get_ok_button().pressed.emit()
-	await _ticks(4)
-	var saved: Variant = JSON.parse_string(FileAccess.get_file_as_string(menu_clip))
+	save_button.pressed.emit()
+	var files := DirAccess.get_files_at(directory)
+	_check(files.size() == 2 and capture.duration() == before,
+		"two menu saves create separate clips in one folder while capture stays paused")
+	var saved: Variant = JSON.parse_string(FileAccess.get_file_as_string(directory.path_join(files[0]))) if not files.is_empty() else null
 	_check(saved is Dictionary and saved.get("schema_version") == 1
 		and saved.get("frames", []).size() == roundi(before * Engine.physics_ticks_per_second),
 		"the menu saves versioned JSON with the buffered samples")
-	if dialog.visible:
-		dialog.hide()
 
 	_key_tap(KEY_ESCAPE)
 	await _ticks(630)
@@ -66,7 +71,9 @@ func _run() -> void:
 	_check(capture.save(paused_clip) == OK and FileAccess.get_sha256(full_clip) == FileAccess.get_sha256(paused_clip),
 		"the reset menu leaves even a full capture unchanged")
 
-	for path in [menu_clip, full_clip, paused_clip]:
+	for filename in files:
+		DirAccess.remove_absolute(directory.path_join(filename))
+	for path in [full_clip, paused_clip]:
 		if FileAccess.file_exists(path):
 			DirAccess.remove_absolute(path)
 	DirAccess.remove_absolute(directory)
