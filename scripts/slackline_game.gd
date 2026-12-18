@@ -11,8 +11,11 @@ const FollowCamera = preload("res://scripts/follow_camera.gd")
 
 const SPAN := 6.4
 const ANCHOR_HEIGHT := 1.63
+const HIGHLINE_SPAN := 12.0
+const START_INSET := 0.9
+const HIGHLINE_FALL_LIMIT := -12.0
 
-enum Menu { NONE, DEV_SETTINGS, CAMERA_SETTINGS, START_FOOT }
+enum Menu { NONE, DEV_SETTINGS, CAMERA_SETTINGS, COURSE, START_CHOICE }
 
 @export_range(ElasticLine.MIN_PRETENSION, ElasticLine.MAX_PRETENSION, ElasticLine.PRETENSION_STEP, "suffix:N")
 var pretension := ElasticLine.DEFAULT_PRETENSION
@@ -22,23 +25,24 @@ var walker: Walker
 var controls := Controls.new()
 var capture := GameplayCapture.new()
 
-var _course := CourseView.new()
+var _course: CourseView
+var _course_kind := CourseView.Kind.FOREST
 var _athlete := AthleteView.new()
 var _hud := GameHud.new()
 var _camera := FollowCamera.new()
 var _follow_z := 0.0
 var _menu := Menu.NONE
 var _starting_side := Walker.Side.LEFT
+var _starting_end := Walker.End.NEAR
 
 
 func _ready() -> void:
 	line = ElasticLine.new(SPAN, ANCHOR_HEIGHT, pretension)
 	line.rigid = true
-	walker = Walker.new(line, Walker.Mode.CLASSIC)
+	walker = Walker.new(line, Walker.Mode.REGULAR)
 	walker.automatic_weight_transfer = false
-	_course.name = "Course"
-	add_child(_course)
-	_course.build(line)
+	_restart_run()
+	_build_course()
 	_athlete.name = "Athlete"
 	add_child(_athlete)
 	_athlete.build()
@@ -46,7 +50,7 @@ func _ready() -> void:
 	add_child(_hud)
 	_hud.build()
 	_hud.dev_settings_requested.connect(_toggle_dev_settings)
-	_hud.tension_changed.connect(line.set_pretension)
+	_hud.tension_changed.connect(func(value: float) -> void: line.set_pretension(value))
 	_hud.brace_strength_changed.connect(func(value: float) -> void: walker.brace_strength = value)
 	_hud.simulation_toggled.connect(_set_simulation_mode)
 	_hud.rigid_support_toggled.connect(_set_rigid_support)
@@ -58,17 +62,15 @@ func _ready() -> void:
 	_hud.camera_adjusted.connect(_camera.set_adjustment)
 	_hud.camera_reset_requested.connect(_reset_camera)
 	_hud.reset_requested.connect(_open_start_choice)
-	_hud.start_foot_selected.connect(_reset_on)
-	_hud.start_choice_cancelled.connect(_close_start_choice)
+	_hud.course_choice_requested.connect(_open_course_choice)
+	_hud.course_selected.connect(_select_course)
 	_camera.name = "FollowCamera"
 	_camera.fov = 49.0
 	_camera.near = 0.06
 	_camera.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
-	_course.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	_athlete.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	add_child(_camera)
 	_camera.make_current()
-	_follow_z = walker.pelvis.z
 	_camera.follow(_follow_z, walker.facing)
 	Input.joy_connection_changed.connect(_on_controller_changed)
 	if DisplayServer.get_name() != "headless":
@@ -76,9 +78,15 @@ func _ready() -> void:
 
 
 func _input(event: InputEvent) -> void:
+	if event is InputEventKey and event.physical_keycode == KEY_H and event.pressed and not event.echo:
+		_hud.toggle_hud()
+		get_viewport().set_input_as_handled()
+		return
 	controls.handle(event)
-	if _menu == Menu.START_FOOT:
+	if _menu == Menu.START_CHOICE:
 		_handle_start_choice(event)
+	elif _menu == Menu.COURSE:
+		_handle_course_choice(event)
 	elif _menu == Menu.CAMERA_SETTINGS:
 		if controls.dev_settings_requested or event.is_action_pressed("ui_cancel"):
 			_close_camera_settings()
@@ -104,10 +112,13 @@ func _input(event: InputEvent) -> void:
 		elif controls.dpad_x != 0 and _hud.adjust_dev_slider(controls.dpad_x):
 			get_viewport().set_input_as_handled()
 		controls.clear_presses()
+	elif controls.course_requested:
+		_open_course_choice()
+		get_viewport().set_input_as_handled()
 	elif controls.reset_requested:
 		_open_start_choice()
 		get_viewport().set_input_as_handled()
-	elif controls.recover_requested or controls.dpad_y != 0 or not controls.turn_presses.is_empty():
+	elif controls.recover_requested or controls.dpad_y != 0 or controls.spread_change != 0 or not controls.turn_presses.is_empty():
 		get_viewport().set_input_as_handled()
 
 
@@ -144,16 +155,65 @@ func _reset_camera() -> void:
 
 
 func _set_simulation_mode(enabled: bool) -> void:
-	walker.mode = Walker.Mode.SIMULATION if enabled else Walker.Mode.CLASSIC
+	walker.mode = Walker.Mode.SIMULATION if enabled else Walker.Mode.REGULAR
 
 
 func _set_rigid_support(enabled: bool) -> void:
 	if line.rigid == enabled:
 		return
 	line.rigid = enabled
-	walker.reset(_starting_side)
-	capture.start_run()
-	_follow_z = walker.pelvis.z
+	_restart_run()
+
+
+func _build_course() -> void:
+	if _course != null:
+		remove_child(_course)
+		_course.queue_free()
+	_course = CourseView.new()
+	_course.name = "Course"
+	_course.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
+	add_child(_course)
+	_course.build(line, _course_kind)
+
+
+func _open_course_choice() -> void:
+	_set_menu(Menu.COURSE)
+	_hud.show_course_choice(true, _course_kind)
+
+
+func _close_course_choice() -> void:
+	_set_menu(Menu.NONE)
+	_hud.show_course_choice(false, _course_kind)
+
+
+func _handle_course_choice(event: InputEvent) -> void:
+	if controls.course_requested or event.is_action_pressed("ui_cancel"):
+		_close_course_choice()
+	elif controls.dpad_y != 0:
+		_hud.move_course_focus(-signi(controls.dpad_y))
+	elif controls.confirm_requested:
+		_hud.confirm_course_choice()
+	else:
+		controls.clear_presses()
+		return
+	controls.clear_presses()
+	get_viewport().set_input_as_handled()
+
+
+func _select_course(kind: int) -> void:
+	_close_course_choice()
+	if kind == _course_kind:
+		return
+	_course_kind = kind
+	var highline := kind == CourseView.Kind.HIGHLINE
+	var span := HIGHLINE_SPAN if highline else SPAN
+	var next_line := ElasticLine.new(span, ANCHOR_HEIGHT, line.pretension)
+	next_line.rigid = line.rigid
+	line = next_line
+	walker.line = line
+	walker.fall_limit_y = HIGHLINE_FALL_LIMIT if highline else 0.0
+	_restart_run()
+	_build_course()
 
 
 func _capture_directory() -> String:
@@ -183,28 +243,18 @@ func _save_capture() -> void:
 
 
 func _open_start_choice() -> void:
-	_set_menu(Menu.START_FOOT)
+	_set_menu(Menu.START_CHOICE)
 	_hud.show_start_choice(true)
-	_hud.focus_start_foot(_starting_side)
 
 
 func _handle_start_choice(event: InputEvent) -> void:
-	var bumpers := controls.bumpers
-	var direction := controls.dpad_x
-	var confirm := controls.confirm_requested
-	controls.clear_presses()
-	if event.is_action_pressed("ui_cancel"):
+	if controls.reset_requested or event.is_action_pressed("ui_cancel"):
 		_close_start_choice()
-	elif bumpers == (1 << Walker.Side.LEFT):
-		_reset_on(Walker.Side.LEFT)
-	elif bumpers == (1 << Walker.Side.RIGHT):
-		_reset_on(Walker.Side.RIGHT)
-	elif direction != 0:
-		_hud.focus_start_foot(Walker.Side.LEFT if direction < 0 else Walker.Side.RIGHT)
-	elif confirm:
-		_hud.confirm_start_choice()
-	else:
-		return
+	elif controls.dpad_x != 0:
+		_reset_on(Walker.Side.LEFT if controls.dpad_x < 0 else Walker.Side.RIGHT, Walker.End.NEAR)
+	elif controls.dpad_y != 0:
+		_reset_on(Walker.Side.LEFT if controls.dpad_y > 0 else Walker.Side.RIGHT, Walker.End.FAR)
+	controls.clear_presses()
 	get_viewport().set_input_as_handled()
 
 
@@ -213,12 +263,18 @@ func _close_start_choice() -> void:
 	_hud.show_start_choice(false)
 
 
-func _reset_on(side: int) -> void:
+func _reset_on(side: int, end: int) -> void:
 	_starting_side = side
-	walker.reset(side)
+	_starting_end = end
+	_restart_run()
+	_close_start_choice()
+
+
+func _restart_run() -> void:
+	var inset := -1.0 if _course_kind == CourseView.Kind.COURT else START_INSET
+	walker.reset(_starting_side, _starting_end, inset)
 	capture.start_run()
 	_follow_z = walker.pelvis.z
-	_close_start_choice()
 
 
 func _on_controller_changed(_device: int, _connected: bool) -> void:
@@ -229,6 +285,7 @@ func _physics_process(delta: float) -> void:
 	if _menu != Menu.NONE:
 		return
 	walker.adjust_crouch(-controls.dpad_y)
+	walker.adjust_leg_spread(controls.spread_change)
 	for direction in controls.turn_presses:
 		walker.request_turn(direction)
 	if controls.jump_prep_requested:
@@ -247,6 +304,7 @@ func _process(delta: float) -> void:
 	_follow_z = lerpf(_follow_z, walker.pelvis.z, 1.0 - exp(-delta * 5.0))
 	_camera.follow(_follow_z, walker.facing)
 	_course.draw_line(line)
-	_course.show_catch(line, walker.catch_station())
+	_course.show_catch(line, walker.catch_station() if _hud.markers_enabled() else -1.0)
+	_athlete.visible = _course_kind != CourseView.Kind.HIGHLINE or walker.phase != Walker.Phase.LANDED
 	_athlete.show_pose(walker)
-	_hud.show_state(walker, controls, _camera)
+	_hud.show_state(walker, controls, _camera, _starting_end)

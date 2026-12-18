@@ -2,6 +2,11 @@ extends Node3D
 
 const Geometry = preload("res://scripts/geometry.gd")
 const ElasticLine = preload("res://scripts/elastic_line.gd")
+const CourseLandscape = preload("res://scripts/course_landscape.gd")
+
+enum Kind { COURT, FOREST, HIGHLINE }
+
+const NAMES := ["Practice court", "Forest", "Mountain highline"]
 const STRAP_HALF_WIDTH := 0.045
 const STRAP_DEPTH := 0.013
 
@@ -12,22 +17,29 @@ var _rail: MeshInstance3D
 var _catch_mark: MeshInstance3D
 
 
-func build(line: ElasticLine) -> void:
-	_add_lighting()
-	_add_ground(line.span)
-	var steel := Geometry.material(Color("#31454a"), 0.53, 0.28)
-	var rubber := Geometry.material(Color("#1e2b30"))
-	var painted := Geometry.material(Color("#f2ad3f"), 0.65)
-	_add_anchor(line.span * 0.5, line.anchor_height, steel, rubber, painted)
-	_add_anchor(-line.span * 0.5, line.anchor_height, steel, rubber, painted)
+func build(line: ElasticLine, kind: int) -> void:
+	_add_lighting(kind)
+	match kind:
+		Kind.FOREST:
+			CourseLandscape.add_forest(self)
+		Kind.HIGHLINE:
+			CourseLandscape.add_highline(self, line.span)
+		_:
+			_add_ground(line.span)
+	_add_anchors(line, kind)
 
 	_webbing.vertex_color_use_as_albedo = true
 	_webbing.roughness = 0.88
 	_strap = Geometry.instance(self, _ribbon, _webbing)
 	var rail_depth := 0.09
+	var rail_color := Color("#a16b41")
+	if kind == Kind.FOREST:
+		rail_color = Color("#80502f")
+	elif kind == Kind.HIGHLINE:
+		rail_color = Color("#d99b4d")
 	_rail = Geometry.box(
 		self, Vector3(STRAP_HALF_WIDTH * 2.0, rail_depth, line.span),
-		Vector3(0.0, line.anchor_height - rail_depth * 0.5, 0.0), Geometry.material(Color("#a16b41"))
+		Vector3(0.0, line.anchor_height - rail_depth * 0.5, 0.0), Geometry.material(rail_color)
 	)
 	var catch_material := Geometry.material(Color("#55dfca"))
 	catch_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -37,7 +49,7 @@ func build(line: ElasticLine) -> void:
 	draw_line(line)
 
 
-func _add_lighting() -> void:
+func _add_lighting(kind: int) -> void:
 	var environment := Environment.new()
 	environment.background_mode = Environment.BG_COLOR
 	environment.background_color = Color("#b8c5bc")
@@ -47,17 +59,48 @@ func _add_lighting() -> void:
 	environment.fog_enabled = true
 	environment.fog_light_color = environment.background_color
 	environment.fog_density = 0.012
-	var world := WorldEnvironment.new()
-	world.environment = environment
-	add_child(world)
-
 	var sun := DirectionalLight3D.new()
 	sun.light_color = Color("#ffecd4")
 	sun.light_energy = 1.04
 	sun.shadow_enabled = true
 	sun.directional_shadow_max_distance = 23.0
 	sun.rotation_degrees = Vector3(-57.0, -35.0, 0.0)
+	match kind:
+		Kind.FOREST:
+			_set_sky(environment, Color("#7198b1"), Color("#c8d6bf"))
+			environment.ambient_light_color = Color("#d2dfcc")
+			environment.ambient_light_energy = 0.66
+			environment.fog_density = 0.016
+			sun.light_color = Color("#fff1d2")
+			sun.light_energy = 0.95
+			sun.rotation_degrees = Vector3(-51.0, -49.0, 0.0)
+			sun.directional_shadow_max_distance = 34.0
+		Kind.HIGHLINE:
+			_set_sky(environment, Color("#6098c2"), Color("#bfd6df"))
+			environment.ambient_light_color = Color("#c3d6e5")
+			environment.ambient_light_energy = 0.63
+			environment.fog_density = 0.0043
+			sun.light_color = Color("#fff0d4")
+			sun.light_energy = 1.08
+			sun.rotation_degrees = Vector3(-48.0, -66.0, 0.0)
+			sun.directional_shadow_max_distance = 36.0
+	var world := WorldEnvironment.new()
+	world.environment = environment
+	add_child(world)
 	add_child(sun)
+
+
+func _set_sky(environment: Environment, zenith: Color, horizon: Color) -> void:
+	var colors := ProceduralSkyMaterial.new()
+	colors.sky_top_color = zenith
+	colors.sky_horizon_color = horizon
+	colors.ground_horizon_color = horizon
+	colors.ground_bottom_color = horizon.darkened(0.16)
+	environment.sky = Sky.new()
+	environment.sky.sky_material = colors
+	environment.background_mode = Environment.BG_SKY
+	environment.fog_light_color = horizon
+	environment.fog_sky_affect = 0.38
 
 
 func _add_ground(span: float) -> void:
@@ -100,21 +143,70 @@ func _add_ground(span: float) -> void:
 		plant.rotation.y = random.randf_range(-PI, PI)
 
 
-func _add_anchor(z: float, height: float, steel: Material, base: Material, paint: Material) -> void:
+func _add_anchors(line: ElasticLine, kind: int) -> void:
+	var half_span := line.span * 0.5
+	if kind == Kind.FOREST:
+		var bark := Geometry.material(Color("#59402d"))
+		var cut_wood := Geometry.material(Color("#bd9567"))
+		var grain := Geometry.material(Color("#8d6743"))
+		var loop := Geometry.material(Color("#c58c49"))
+		for z: float in [half_span, -half_span]:
+			_add_stump(z, line.anchor_height, bark, cut_wood, grain, loop)
+		return
+
+	var steel := Geometry.material(Color("#31454a"), 0.53, 0.28)
+	var rubber := Geometry.material(Color("#1e2b30"))
+	var painted := Geometry.material(Color("#f2ad3f"), 0.65)
+	var ground_y := CourseLandscape.HIGHLINE_LEDGE_Y if kind == Kind.HIGHLINE else 0.0
+	for z: float in [half_span, -half_span]:
+		_add_metal_anchor(z, line.anchor_height, ground_y, steel, rubber, painted)
+
+
+func _add_stump(z: float, height: float, bark: Material, cut_wood: Material, grain: Material, loop: Material) -> void:
+	const TOP_RADIUS := 0.185
+	const BASE_RADIUS := 0.245
+	var top_y := height + 0.19
+	var line_radius := lerpf(BASE_RADIUS, TOP_RADIUS, height / top_y)
+	var center := Vector3(0.0, 0.0, z + signf(z) * line_radius)
+	var stump := Geometry.cylinder(self, TOP_RADIUS, BASE_RADIUS, top_y, bark, center + Vector3.UP * top_y * 0.5)
+	stump.name = "FarAnchor" if z < 0.0 else "NearAnchor"
+	for angle: float in [0.24, 2.43, 4.58]:
+		var root := Geometry.cylinder(self, 0.075, 0.016, 1.0, bark)
+		var tip := Vector3(cos(angle) * 0.47, 0.015, sin(angle) * 0.47)
+		Geometry.connect_ends(root, center + Vector3.UP * 0.19, center + tip)
+
+	var crown := center + Vector3.UP * top_y
+	Geometry.cylinder(self, 0.173, 0.173, 0.01, cut_wood, crown)
+	for radius: float in [0.068, 0.106, 0.142]:
+		var ring := TorusMesh.new()
+		ring.inner_radius = radius
+		ring.outer_radius = radius + 0.009
+		ring.rings = 24
+		ring.ring_segments = 6
+		Geometry.instance(self, ring, grain, crown + Vector3(0.007, 0.006, -0.003))
+
+	var loop_radius := line_radius + 0.011
+	Geometry.cylinder(self, loop_radius, loop_radius, 0.086, loop, center + Vector3.UP * (height - 0.038))
+
+
+func _add_metal_anchor(z: float, height: float, ground_y: float, steel: Material, base: Material, paint: Material) -> void:
 	var away := signf(z)
-	Geometry.box(self, Vector3(0.66, 0.10, 0.64), Vector3(0.0, 0.049, z), base)
+	var pillar_height := height + 0.22 - ground_y
+	Geometry.box(self, Vector3(0.66, 0.10, 0.64), Vector3(0.0, ground_y + 0.049, z), base)
 	var pillar := Geometry.box(
-		self, Vector3(0.20, height + 0.22, 0.22),
-		Vector3(0.0, (height + 0.22) * 0.5, z + away * 0.10), steel
+		self, Vector3(0.20, pillar_height, 0.22),
+		Vector3(0.0, ground_y + pillar_height * 0.5, z + away * 0.10), steel
 	)
 	pillar.name = "FarAnchor" if z < 0.0 else "NearAnchor"
 	var brace := Geometry.cylinder(self, 0.052, 0.071, 1.0, steel)
-	Geometry.connect_ends(brace, Vector3(0.0, height - 0.51, z + away * 0.13), Vector3(0.0, 0.10, z + away * 0.57))
+	var brace_y := height - 0.51 * (height - ground_y) / height
+	Geometry.connect_ends(brace, Vector3(0.0, brace_y, z + away * 0.13),
+		Vector3(0.0, ground_y + 0.10, z + away * 0.57))
 	Geometry.box(self, Vector3(0.29, 0.135, 0.27), Vector3(0.0, height, z + away * 0.09), base)
 	Geometry.box(self, Vector3(0.216, 0.053, 0.234), Vector3(0.0, height + 0.195, z + away * 0.10), paint)
 	for x in [-0.20, 0.20]:
 		for end in [-0.19, 0.19]:
-			Geometry.cylinder(self, 0.031, 0.031, 0.02, steel, Vector3(x, 0.108, z + end))
+			Geometry.cylinder(self, 0.031, 0.031, 0.02, steel, Vector3(x, ground_y + 0.108, z + end))
 
 
 func draw_line(line: ElasticLine) -> void:

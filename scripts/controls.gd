@@ -6,9 +6,11 @@ const TRIGGER_DEADZONE := 0.05
 var gamepad_prompts := false
 var bumpers := 0
 var dpad_x := 0
+var spread_change := 0
 var turn_presses: Array[int] = []
 var dpad_y := 0
 var reset_requested := false
+var course_requested := false
 var jump_prep_requested := false
 var recover_requested := false
 var dev_settings_requested := false
@@ -41,15 +43,23 @@ func _handle_key(key: int) -> void:
 		KEY_O:
 			bumpers |= 2
 		KEY_LEFT:
-			_horizontal_press(-1)
+			dpad_x -= 1
+			turn_presses.append(-1)
 		KEY_RIGHT:
-			_horizontal_press(1)
+			dpad_x += 1
+			turn_presses.append(1)
+		KEY_MINUS:
+			spread_change -= 1
+		KEY_EQUAL:
+			spread_change += 1
 		KEY_UP:
 			dpad_y += 1
 		KEY_DOWN:
 			dpad_y -= 1
 		KEY_R:
 			reset_requested = true
+		KEY_C:
+			course_requested = true
 		KEY_F:
 			jump_prep_requested = true
 		KEY_SPACE:
@@ -74,26 +84,28 @@ func _handle_button(button: int) -> void:
 		JOY_BUTTON_LEFT_STICK, JOY_BUTTON_RIGHT_STICK:
 			jump_prep_requested = true
 		JOY_BUTTON_DPAD_LEFT:
-			_horizontal_press(-1)
+			dpad_x -= 1
+			spread_change -= 1
 		JOY_BUTTON_DPAD_RIGHT:
-			_horizontal_press(1)
+			dpad_x += 1
+			spread_change += 1
 		JOY_BUTTON_DPAD_UP:
 			dpad_y += 1
 		JOY_BUTTON_DPAD_DOWN:
 			dpad_y -= 1
 		JOY_BUTTON_Y:
 			reset_requested = true
+		JOY_BUTTON_X:
+			turn_presses.append(-1)
+		JOY_BUTTON_B:
+			turn_presses.append(1)
+		JOY_BUTTON_BACK:
+			course_requested = true
 		JOY_BUTTON_START:
 			dev_settings_requested = true
 		JOY_BUTTON_A:
 			confirm_requested = true
 			recover_requested = true
-
-
-func _horizontal_press(direction: int) -> void:
-	# Menus use the net adjustment. Gameplay needs the order, even within a tick.
-	dpad_x += direction
-	turn_presses.append(direction)
 
 
 func refresh_device() -> void:
@@ -149,9 +161,11 @@ func _keys(left: int, right: int, back: int, forward: int) -> Vector2:
 func clear_presses() -> void:
 	bumpers = 0
 	dpad_x = 0
+	spread_change = 0
 	turn_presses.clear()
 	dpad_y = 0
 	reset_requested = false
+	course_requested = false
 	jump_prep_requested = false
 	recover_requested = false
 	dev_settings_requested = false

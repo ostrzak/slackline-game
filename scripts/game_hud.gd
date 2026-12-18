@@ -5,6 +5,7 @@ const ElasticLine = preload("res://scripts/elastic_line.gd")
 const Controls = preload("res://scripts/controls.gd")
 const AthleteView = preload("res://scripts/athlete_view.gd")
 const FollowCamera = preload("res://scripts/follow_camera.gd")
+const CourseView = preload("res://scripts/course_view.gd")
 
 signal dev_settings_requested
 signal tension_changed(value: float)
@@ -19,8 +20,8 @@ signal camera_settings_closed
 signal camera_adjusted(value: float, index: int)
 signal camera_reset_requested
 signal reset_requested
-signal start_foot_selected(side: int)
-signal start_choice_cancelled
+signal course_choice_requested
+signal course_selected(kind: int)
 
 const INK := Color("#edf7ed")
 const QUIET := Color("#aac4bd")
@@ -46,6 +47,8 @@ class BalanceDot extends Node2D:
 		draw_circle(Vector2.ZERO, 4.5, GRAVITY_COLOR, true, -1.0, true)
 
 
+var _gameplay := Control.new()
+var _hud_toggle := CheckButton.new()
 var _balance_dot := BalanceDot.new()
 var _foot_assignments: Array[Label] = []
 var _foot_prompts: Array[Label] = []
@@ -75,9 +78,10 @@ var _weight_transfer: CheckButton
 var _save_capture: Button
 var _capture_status: Label
 var _dev_resume: Button
+var _course_button: Button
+var _course_overlay: ColorRect
+var _course_choices: Array[Control] = []
 var _start_overlay: ColorRect
-var _start_feet: Array[Button] = []
-var _start_cancel: Button
 var _type := SystemFont.new()
 
 
@@ -88,9 +92,14 @@ func build() -> void:
 	add_child(root)
 	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	root.add_child(_balance_dot)
+	# Keep menus outside the gameplay layer so the player can always restore it.
+	_gameplay.name = "Gameplay"
+	_gameplay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(_gameplay)
+	_gameplay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 
 	var margin := MarginContainer.new()
-	root.add_child(margin)
+	_gameplay.add_child(margin)
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	margin.add_theme_constant_override("margin_left", 30)
 	margin.add_theme_constant_override("margin_right", 30)
@@ -105,6 +114,9 @@ func build() -> void:
 	layout.add_child(header)
 	header.add_child(_label("SLACKLINE", 30, Color("#193431")))
 	_spacer(header)
+	_course_button = _button("C   Courses")
+	_course_button.pressed.connect(course_choice_requested.emit)
+	header.add_child(_course_button)
 	_dev_button = _button("P   Dev settings")
 	_dev_button.pressed.connect(dev_settings_requested.emit)
 	header.add_child(_dev_button)
@@ -134,7 +146,7 @@ func build() -> void:
 
 	_fall = CenterContainer.new()
 	_fall.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	root.add_child(_fall)
+	_gameplay.add_child(_fall)
 	_fall.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
 	_fall.offset_left = -158.0
 	_fall.offset_right = 158.0
@@ -154,14 +166,35 @@ func build() -> void:
 	_fall.hide()
 	_build_dev_settings(root)
 	_build_camera_settings(root)
+	_build_course_choice(root)
 	_build_start_choice(root)
+
+
+func toggle_hud() -> void:
+	_hud_toggle.button_pressed = not _hud_toggle.button_pressed
+
+
+func hud_enabled() -> bool:
+	return _hud_toggle.button_pressed
+
+
+func markers_enabled() -> bool:
+	return _balance_dot_toggle.button_pressed
 
 
 func _build_dev_settings(root: Control) -> void:
 	_dev_overlay = ColorRect.new()
 	_dev_overlay.name = "DevSettings"
 	var body := _modal_body(root, _dev_overlay, 432.0)
+	body.add_theme_constant_override("separation", 9)
 	body.add_child(_label("Dev settings", 25, INK))
+
+	_hud_toggle.name = "ShowHUD"
+	_hud_toggle.text = "Show HUD (H)"
+	_hud_toggle.button_pressed = true
+	_hud_toggle.add_theme_font_override("font", _type)
+	_hud_toggle.toggled.connect(_gameplay.set_visible)
+	body.add_child(_hud_toggle)
 
 	_simulation = CheckButton.new()
 	_simulation.name = "SimulationMode"
@@ -194,7 +227,7 @@ func _build_dev_settings(root: Control) -> void:
 
 	_balance_dot_toggle = CheckButton.new()
 	_balance_dot_toggle.name = "BalanceDotToggle"
-	_balance_dot_toggle.text = "Center of gravity dot"
+	_balance_dot_toggle.text = "Balance dot and foot placement"
 	_balance_dot_toggle.button_pressed = true
 	_balance_dot_toggle.add_theme_font_override("font", _type)
 	body.add_child(_balance_dot_toggle)
@@ -217,7 +250,7 @@ func _build_dev_settings(root: Control) -> void:
 
 	row = HBoxContainer.new()
 	body.add_child(row)
-	row.add_child(_label("Classic brace strength", 17, INK))
+	row.add_child(_label("Regular brace strength", 17, INK))
 	_spacer(row)
 	_brace_value = _label("", 17, AthleteView.SIDE_COLORS[0])
 	row.add_child(_brace_value)
@@ -323,31 +356,60 @@ func _on_camera_slider_changed(value: float, index: int) -> void:
 	camera_adjusted.emit(value, index)
 
 
+func _build_course_choice(root: Control) -> void:
+	_course_overlay = ColorRect.new()
+	_course_overlay.name = "CourseChoice"
+	var body := _modal_body(root, _course_overlay, 350.0)
+	body.add_child(_label("Courses", 25, INK))
+	for kind in range(CourseView.NAMES.size()):
+		var choice := _button(CourseView.NAMES[kind])
+		choice.custom_minimum_size.y = 42.0
+		choice.pressed.connect(course_selected.emit.bind(kind))
+		body.add_child(choice)
+		_course_choices.append(choice)
+
+
+func show_course_choice(open: bool, selected: int) -> void:
+	_course_overlay.visible = open
+	if open:
+		_course_choices[selected].grab_focus()
+
+
+func move_course_focus(direction: int) -> void:
+	_move_focus(_course_choices, direction)
+
+
+func confirm_course_choice() -> void:
+	for kind in range(_course_choices.size()):
+		if _course_choices[kind].has_focus():
+			course_selected.emit(kind)
+			return
+
+
 func _build_start_choice(root: Control) -> void:
 	_start_overlay = ColorRect.new()
-	_start_overlay.name = "StartFootChoice"
-	var body := _modal_body(root, _start_overlay, 426.0)
-	body.add_child(_label("Choose a starting foot", 25, INK))
+	_start_overlay.name = "StartChoice"
+	var body := _modal_body(root, _start_overlay, 400.0)
+	body.add_child(_label("Choose a start", 25, INK))
+	body.add_child(_label("Press a D-pad direction or arrow key", 15, QUIET))
 
 	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 10)
+	row.add_theme_constant_override("separation", 14)
 	body.add_child(row)
-	for side in range(2):
-		var foot := _button("Left foot" if side == Walker.Side.LEFT else "Right foot")
-		foot.name = "StartLeft" if side == Walker.Side.LEFT else "StartRight"
-		foot.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		foot.custom_minimum_size.y = 46.0
-		var accent: Color = AthleteView.SIDE_COLORS[side]
-		foot.add_theme_color_override("font_color", accent)
-		foot.add_theme_stylebox_override("normal", _style(SURFACE, accent.darkened(0.39), 11, 8))
-		foot.pressed.connect(start_foot_selected.emit.bind(side))
-		row.add_child(foot)
-		_start_feet.append(foot)
-
-	_start_cancel = _button("Cancel")
-	_start_cancel.size_flags_horizontal = Control.SIZE_SHRINK_END
-	_start_cancel.pressed.connect(start_choice_cancelled.emit)
-	body.add_child(_start_cancel)
+	for end in range(2):
+		var column := VBoxContainer.new()
+		column.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		column.add_theme_constant_override("separation", 7)
+		row.add_child(column)
+		var near_end := end == Walker.End.NEAR
+		column.add_child(_label("Near end" if near_end else "Far end", 16, INK))
+		var arrows := ["←", "→"] if near_end else ["↑", "↓"]
+		for side in range(2):
+			var accent: Color = AthleteView.SIDE_COLORS[side]
+			var card := _panel(Color("#1b3035"), accent.darkened(0.42), 12, 8)
+			var foot := "Left foot" if side == Walker.Side.LEFT else "Right foot"
+			card.add_child(_label("%s    %s" % [arrows[side], foot], 18, accent))
+			column.add_child(card)
 
 
 func _modal_body(root: Control, overlay: ColorRect, width: float, left_aligned := false) -> VBoxContainer:
@@ -374,19 +436,6 @@ func _modal_body(root: Control, overlay: ColorRect, width: float, left_aligned :
 
 func show_start_choice(open: bool) -> void:
 	_start_overlay.visible = open
-
-
-func focus_start_foot(side: int) -> void:
-	_start_feet[side].grab_focus()
-
-
-func confirm_start_choice() -> void:
-	for side in range(_start_feet.size()):
-		if _start_feet[side].has_focus():
-			start_foot_selected.emit(side)
-			return
-	if _start_cancel.has_focus():
-		start_choice_cancelled.emit()
 
 
 func show_dev_settings(open: bool, walker: Walker) -> void:
@@ -418,7 +467,8 @@ func show_capture_status(seconds: float, message := "") -> void:
 
 
 func move_dev_focus(direction: int) -> void:
-	var choices: Array[Control] = [_simulation, _rigid_support, _postural_reflex, _weight_transfer, _balance_dot_toggle]
+	var choices: Array[Control] = [_hud_toggle, _simulation, _rigid_support, _postural_reflex,
+		_weight_transfer, _balance_dot_toggle]
 	if _dev_slider.editable:
 		choices.append(_dev_slider)
 	choices.append(_brace_slider)
@@ -489,11 +539,12 @@ func _add_foot(row: HBoxContainer, side: int) -> void:
 	_foot_assignments.append(assignment)
 
 
-func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
-	_balance_dot.show_balance(walker, camera, _balance_dot_toggle.button_pressed)
+func show_state(walker: Walker, controls: Controls, camera: Camera3D, starting_end: int) -> void:
+	_balance_dot.show_balance(walker, camera, markers_enabled())
 	var pad := controls.gamepad_prompts
 	var reset := "△ / Y" if pad else "R"
 	_reset.text = "%s   Reset" % reset
+	_course_button.text = "Select / View   Courses" if pad else "C   Courses"
 	_dev_button.text = "Options / Menu   Dev settings" if pad else "P   Dev settings"
 	_dev_keys.text = "↑ ↓ / Bumpers   Select" if pad else "↑ ↓ / Tab   Select"
 	if _brace_slider.has_focus():
@@ -502,8 +553,6 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 		_dev_keys.text = "← → Slack tension\n" + _dev_keys.text
 	_foot_prompts[0].text = "L1 / LB" if pad else "Q"
 	_foot_prompts[1].text = "R1 / RB" if pad else "O"
-	_start_feet[0].text = "Left foot   %s" % _foot_prompts[0].text
-	_start_feet[1].text = "Right foot   %s" % _foot_prompts[1].text
 
 	for side in range(walker.feet.size()):
 		var foot := walker.feet[side]
@@ -518,7 +567,7 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 			assignment.text = "SHIFTING WEIGHT"
 		elif foot.planted:
 			var state := "BRACING" if foot.brace > 0.14 else "PLANTED"
-			assignment.text = state + "  /  LEAN" if side == walker.torso_owner else state
+			assignment.text = state + "  /  LEAN"
 		elif foot.plant_request_time > 0.0:
 			assignment.text = "PLANT QUEUED"
 		elif foot.feedback_time > 0.0:
@@ -528,9 +577,9 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 		var color := Color("#ffcb93") if foot.feedback_time > 0.0 else INK
 		assignment.add_theme_color_override("font_color", color)
 
-	var mode := "Classic" if walker.mode == Walker.Mode.CLASSIC else "Simulation"
+	var mode := "Regular" if walker.mode == Walker.Mode.REGULAR else "Simulation"
 	_mode_label.text = "Rail  ·  " + mode if walker.line.rigid else mode
-	if walker.heading < 0:
+	if (walker.heading > 0) != (starting_end == Walker.End.NEAR):
 		_mode_label.text += "  ·  Returning"
 	if walker.phase == Walker.Phase.AIRBORNE:
 		_mode_label.text += "  ·  In air"
@@ -555,19 +604,22 @@ func show_state(walker: Walker, controls: Controls, camera: Camera3D) -> void:
 	elif walker.pending_lift != Walker.Side.NONE:
 		_hint.text = "Shifting onto the other foot. Press %s again to cancel." % _foot_prompts[walker.pending_lift].text
 	else:
-		var bracing := walker.mode == Walker.Mode.CLASSIC and not walker.jump_prepared
+		var bracing := walker.mode == Walker.Mode.REGULAR and not walker.jump_prepared
 		var flex := "Flex / brace" if bracing else "Flex"
 		if pad:
 			_hint.text = "Sticks   Lean / reach     Bumpers   Plant / lift     Triggers   %s" % flex
 		else:
 			_hint.text = "WASD / IJKL   Lean / reach     Q / O   Plant / lift     Z / M   %s     Shift   Fine tilt" % flex
 		if walker.can_turn():
-			_hint.text += "     ← →   Turn"
+			_hint.text += "     □ ○ / X B   Turn" if pad else "     ← →   Turn"
+		elif walker.phase == Walker.Phase.BALANCING:
+			var width_keys := "D-pad ← →" if pad else "− / ="
+			_hint.text += "     %s   Free leg %d cm" % [width_keys, roundi(walker.leg_spread() * 100.0)]
 		if walker.jump_prepared:
 			_hint.text += "\nCrouch, then release on the rebound"
 		else:
 			_hint.text += "\nD-pad ↑ ↓   Knee flex" if pad else "\n↑ ↓   Knee flex"
-		if walker.mode == Walker.Mode.CLASSIC and walker.torso_owner != Walker.Side.NONE:
+		if walker.mode == Walker.Mode.REGULAR and walker.torso_owner != Walker.Side.NONE:
 			var prep_key := "L3 / R3" if pad else "F"
 			var toggle := "Return to brace" if walker.jump_prepared else "Jump prep"
 			var recover := "✕ / A" if pad else "Space"

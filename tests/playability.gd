@@ -5,6 +5,7 @@ const SlacklineGame = preload("res://scripts/slackline_game.gd")
 const Controls = preload("res://scripts/controls.gd")
 const Walker = preload("res://scripts/walker.gd")
 const ElasticLine = preload("res://scripts/elastic_line.gd")
+const CourseView = preload("res://scripts/course_view.gd")
 
 const TICK := 1.0 / 120.0
 const TEST_PAD := 13
@@ -36,6 +37,7 @@ func _run() -> void:
 	_test_deep_crouch(ElasticLine.MIN_PRETENSION)
 	_test_deep_crouch(ElasticLine.MAX_PRETENSION)
 	_test_balance_authority()
+	_test_free_leg_width()
 	_test_rigid_support()
 	_test_manual_recovery()
 	_test_manual_recovery(true)
@@ -56,7 +58,7 @@ func _run() -> void:
 	for starting_side in [Walker.Side.LEFT, Walker.Side.RIGHT]:
 		_test_walking(1.0, starting_side)
 		_test_walking(-1.0, starting_side)
-	_test_classic_plant()
+	_test_regular_plant()
 	_test_trigger_brace()
 	_test_jumps()
 	_test_manual_landings()
@@ -68,9 +70,11 @@ func _run() -> void:
 	_test_turn_contacts()
 	_test_turn_jumps()
 	await _test_game_inputs()
-	await _test_classic_inputs()
+	await _test_regular_inputs()
+	await _test_hud_toggle()
 	await _test_camera_controls()
 	await _test_turn_inputs()
+	await _test_courses_and_starts()
 	print("%d/%d slackline checks passed" % [_checks - _failures, _checks])
 	quit(0 if _failures == 0 else 1)
 
@@ -261,10 +265,47 @@ func _test_balance_authority() -> void:
 		dual[0].step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
 		dual[1].step(TICK, Vector2.ZERO, Vector2.RIGHT * 0.58, 0.0, 0.0, 0)
 		dual[2].step(TICK, Vector2.RIGHT * 0.58, Vector2.ZERO, 0.0, 0.0, 0)
-	_check(dual[0].pelvis.is_equal_approx(dual[1].pelvis) and absf(dual[1].lean.x) < 0.0001,
-		"the second planted leg stops acting as a swing counterweight")
+	_check(dual[1].pelvis.x > dual[0].pelvis.x and dual[1].lean.is_equal_approx(dual[2].lean),
+		"the newly planted leg's stick gains equal lean authority after a short delay")
+	for owner in [Walker.Side.LEFT, Walker.Side.RIGHT]:
+		var w := _walker()
+		w.reset(owner)
+		_plant_next_foot(w, owner, 1.0)
+		var trim := Vector2(0.15, 0.0)
+		for tick in 5:
+			_step_with_roles(w, owner, trim, -trim)
+		_check(w.lean.is_equal_approx(trim * Walker.LEAN_LIMIT), "only the new stick waits after planting")
+		for tick in 6:
+			_step_with_roles(w, owner, trim, -trim)
+		_check(w.lean.is_zero_approx(), "opposite trims cancel once both sticks are active")
+		_step_with_roles(w, owner, Vector2.RIGHT, Vector2.RIGHT)
+		_check(is_equal_approx(w.lean.x, Walker.LEAN_LIMIT.x), "combined inputs respect the lean limit")
 	_check(dual[2].pelvis.x > dual[0].pelvis.x + 0.012 and dual[2].lean.x > 0.20
 		and dual[2].feet[1].planted, "torso control takes over when both feet are planted")
+
+
+func _test_free_leg_width() -> void:
+	for owner in [0, 1]:
+		var w := _walker(1250.0, true, Walker.Mode.REGULAR)
+		w.reset(owner)
+		var free: int = 1 - owner
+		var sign_x := w.side_sign(free)
+		w.adjust_leg_spread(3)
+		_idle(w, 1)
+		_check((w.feet[free].sole.x - w.pelvis.x) * sign_x < 0.21, "width eases into a new setting")
+		_idle(w, 24)
+		_check(is_equal_approx(w.leg_spread(), 0.34) and w.lean.is_zero_approx()
+			and (w.balance_center().x - w.pelvis.x) * sign_x > 0.05,
+			"widening either free leg shifts balance without automatic counterlean")
+		w.reset(owner)
+		w.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0, true)
+		_idle(w, 480)
+		_check(w.recovery == Walker.Recovery.SETTLED and w.lean.x * sign_x < -0.4,
+			"explicit recovery can hold a wider stance after reset")
+		w.adjust_leg_spread(-5)
+		w.reset(owner)
+		_check(is_equal_approx((w.feet[free].sole.x - w.pelvis.x) * sign_x, 0.10),
+			"narrowest free-leg setting survives reset")
 
 
 func _test_rigid_support() -> void:
@@ -332,7 +373,7 @@ func _test_postural_reflex() -> void:
 	_check(absf(quick.postural_roll) < absf(slow.postural_roll) * 0.1 and is_zero_approx(far.postural_roll),
 		"the same lean at high lateral speed and a lean beyond the recovery range get no meaningful reflex")
 	_check(is_zero_approx(disabled.postural_roll), "the postural reflex can be disabled")
-	var prepping := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.CLASSIC)
+	var prepping := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.REGULAR)
 	prepping.pelvis.x += 0.045
 	prepping.toggle_jump_prep()
 	prepping.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.3, 0.0, 0)
@@ -366,7 +407,7 @@ func _test_fore_aft_bracing() -> void:
 
 
 func _centered_stance(rail: bool, crouch: int) -> Walker:
-	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, rail, Walker.Mode.CLASSIC)
+	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, rail, Walker.Mode.REGULAR)
 	walker.automatic_weight_transfer = false
 	walker.adjust_crouch(crouch)
 	walker.reset()
@@ -440,7 +481,7 @@ func _test_manual_stance() -> void:
 
 
 func _test_contact_blend() -> void:
-	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.CLASSIC)
+	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.REGULAR)
 	walker.automatic_weight_transfer = false
 	var aim := Vector2(-0.385, 0.58)
 	for frame in range(20):
@@ -574,7 +615,7 @@ func _step_with_roles(walker: Walker, owner: int, torso: Vector2, swing: Vector2
 
 
 func _test_manual_lift() -> void:
-	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.CLASSIC)
+	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, true, Walker.Mode.REGULAR)
 	_plant_next_foot(walker, Walker.Side.LEFT, 1.0)
 	walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, LEFT_BUMPER)
 	_check(walker.feet[0].planted and walker.feet[1].planted and walker.pending_lift == Walker.Side.LEFT,
@@ -588,7 +629,7 @@ func _test_manual_lift() -> void:
 
 
 func _test_trailing_foot_reach(heading: int) -> void:
-	for mode in [Walker.Mode.CLASSIC, Walker.Mode.SIMULATION]:
+	for mode in [Walker.Mode.REGULAR, Walker.Mode.SIMULATION]:
 		var walker := _walker(ElasticLine.DEFAULT_PRETENSION, true, mode)
 		walker.automatic_weight_transfer = false
 		if heading < 0:
@@ -608,9 +649,9 @@ func _test_trailing_foot_reach(heading: int) -> void:
 		walker.pelvis = Vector3(heading * 0.0241, walker.line.anchor_height + 0.8047, heading * 0.560)
 		walker.velocity = Vector3(heading * 0.028, -0.0025, heading * -0.1995)
 		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
-		if mode == Walker.Mode.CLASSIC:
+		if mode == Walker.Mode.REGULAR:
 			_check(walker.phase == Walker.Phase.BALANCING and walker.feet[0].planted and front.planted,
-				"Classic lets the hips move a little farther over the loaded front foot")
+				"Regular lets the hips move a little farther over the loaded front foot")
 			walker.pelvis.z -= heading * 0.06
 			walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
 			_check(walker.phase == Walker.Phase.FALLING, "a larger forward overreach still causes a fall")
@@ -618,47 +659,47 @@ func _test_trailing_foot_reach(heading: int) -> void:
 			_check(walker.phase == Walker.Phase.FALLING, "Simulation uses the original reach limit")
 
 
-func _test_classic_plant() -> void:
-	var classic := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.CLASSIC)
+func _test_regular_plant() -> void:
+	var regular := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.REGULAR)
 	var simulation := _walker()
 	var aim := Vector2(-0.385, 0.59)
-	for walker in [classic, simulation]:
+	for walker in [regular, simulation]:
 		walker.step(TICK, Vector2.ZERO, aim, 0.0, 0.0, RIGHT_BUMPER)
-	_check(classic.feet[1].plant_request_time > 0.0 and not classic.feet[1].planted
-		and simulation.feet[1].plant_request_time == 0.0, "an early plant tap waits only in Classic")
+	_check(regular.feet[1].plant_request_time > 0.0 and not regular.feet[1].planted
+		and simulation.feet[1].plant_request_time == 0.0, "an early plant tap waits only in Regular")
 	for frame in range(20):
-		for walker in [classic, simulation]:
+		for walker in [regular, simulation]:
 			walker.step(TICK, Vector2.ZERO, aim, 0.0, 0.0, 0)
-	_check(classic.feet[1].planted and classic.feet[1].plant_request_time == 0.0 and not simulation.feet[1].planted,
+	_check(regular.feet[1].planted and regular.feet[1].plant_request_time == 0.0 and not simulation.feet[1].planted,
 		"the queued tap catches as soon as the foot reaches the line")
 
-	classic.reset()
-	classic.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, RIGHT_BUMPER)
+	regular.reset()
+	regular.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, RIGHT_BUMPER)
 	for frame in range(28):
-		classic.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+		regular.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
 	for frame in range(20):
-		classic.step(TICK, Vector2.ZERO, aim, 0.0, 0.0, 0)
-	_check(not classic.feet[1].planted and classic.feet[1].plant_request_time == 0.0 and classic.catch_station() >= 0.0,
+		regular.step(TICK, Vector2.ZERO, aim, 0.0, 0.0, 0)
+	_check(not regular.feet[1].planted and regular.feet[1].plant_request_time == 0.0 and regular.catch_station() >= 0.0,
 		"the catch marker appears when a foot can plant, even after an earlier tap expires")
 
-	classic.reset()
+	regular.reset()
 	simulation.reset()
 	var graze := Vector2(-0.16, 0.61)
-	for walker in [classic, simulation]:
+	for walker in [regular, simulation]:
 		for frame in range(16):
 			walker.step(TICK, Vector2.ZERO, graze, 0.0, 0.0, 0)
 		walker.step(TICK, Vector2.ZERO, graze, 0.0, 0.0, RIGHT_BUMPER)
-	_check(classic.feet[1].planted and not simulation.feet[1].planted,
+	_check(regular.feet[1].planted and not simulation.feet[1].planted,
 		"a deliberate graze catches within the wider horizontal window")
 
 
 func _test_trigger_brace() -> void:
-	var classic := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.CLASSIC)
+	var regular := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.REGULAR)
 	var simulation := _walker()
 	var peak_slip: Array[float] = [0.0, 0.0]
 	var strap_sway := 0.0
 	for index in range(2):
-		var walker := classic if index == 0 else simulation
+		var walker := regular if index == 0 else simulation
 		for frame in range(95):
 			walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.35, 0.0, 0)
 		for frame in range(27):
@@ -670,25 +711,25 @@ func _test_trigger_brace() -> void:
 			var standing := walker.feet[0]
 			var slip := absf(walker.velocity.x - walker.line.velocity_at(standing.station).x)
 			peak_slip[index] = maxf(peak_slip[index], slip)
-			if walker == classic:
+			if walker == regular:
 				strap_sway = maxf(strap_sway, absf(standing.sole.x))
-	_check(peak_slip[0] < peak_slip[1] * 0.60 and strap_sway > 0.025 and classic.phase == Walker.Phase.BALANCING,
+	_check(peak_slip[0] < peak_slip[1] * 0.60 and strap_sway > 0.025 and regular.phase == Walker.Phase.BALANCING,
 		"a partial trigger squeeze reduces relative slip while the elastic strap sways")
-	_check(classic.feet[0].brace > 0.4 and simulation.feet[0].brace == 0.0,
-		"only Classic adds trigger damping to the same knee flex")
+	_check(regular.feet[0].brace > 0.4 and simulation.feet[0].brace == 0.0,
+		"only Regular adds trigger damping to the same knee flex")
 	for frame in range(15):
-		classic.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.65, 0)
-	_check(classic.feet[0].brace == 0.0 and classic.feet[1].brace == 0.0 and classic.feet[1].flex > 0.5,
+		regular.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.65, 0)
+	_check(regular.feet[0].brace == 0.0 and regular.feet[1].brace == 0.0 and regular.feet[1].flex > 0.5,
 		"releasing the loaded trigger disengages the brace, and the free trigger flexes independently")
-	classic.adjust_crouch(2)
-	classic.reset()
+	regular.adjust_crouch(2)
+	regular.reset()
 	for frame in range(45):
-		classic.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.5, 0.0, 0)
-	_check(is_equal_approx(classic.feet[0].flex, 0.6) and is_equal_approx(classic.feet[0].brace, 0.6 / 0.65)
-		and classic.feet[1].brace == 0.0, "the preset and half trigger share the loaded leg's flex and brace")
+		regular.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.5, 0.0, 0)
+	_check(is_equal_approx(regular.feet[0].flex, 0.6) and is_equal_approx(regular.feet[0].brace, 0.6 / 0.65)
+		and regular.feet[1].brace == 0.0, "the preset and half trigger share the loaded leg's flex and brace")
 	for frame in range(45):
-		classic.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
-	_check(is_equal_approx(classic.feet[0].flex, 0.2) and is_equal_approx(classic.feet[0].brace, 0.2 / 0.65),
+		regular.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
+	_check(is_equal_approx(regular.feet[0].flex, 0.2) and is_equal_approx(regular.feet[0].brace, 0.2 / 0.65),
 		"releasing the trigger returns flex and bracing to the preset")
 
 
@@ -716,13 +757,13 @@ func _land(walker: Walker, buttons := 0, flex := 0.0) -> void:
 
 
 func _test_jumps() -> void:
-	var dropped := _walker(1250.0, true, Walker.Mode.CLASSIC)
+	var dropped := _walker(1250.0, true, Walker.Mode.REGULAR)
 	dropped.toggle_jump_prep()
 	dropped.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, LEFT_BUMPER)
 	_check(dropped.phase == Walker.Phase.FALLING, "lifting the last foot in Jump Prep cannot generate thrust")
 
 	for side in [Walker.Side.LEFT, Walker.Side.RIGHT]:
-		var hop := _walker(1250.0, false, Walker.Mode.CLASSIC)
+		var hop := _walker(1250.0, false, Walker.Mode.REGULAR)
 		hop.reset(side)
 		_launch(hop)
 		var point := hop.line.point_at(hop.feet[side].station)
@@ -737,7 +778,7 @@ func _test_jumps() -> void:
 			"a centered impact leaves a small manual correction toward either supporting hip")
 
 	for direction in [-1.0, 1.0]:
-		var travel := _walker(1250.0, false, Walker.Mode.CLASSIC)
+		var travel := _walker(1250.0, false, Walker.Mode.REGULAR)
 		travel.toggle_jump_prep()
 		var start := travel.feet[0].station
 		for tick in range(145):
@@ -758,7 +799,7 @@ func _test_jumps() -> void:
 		and absf(dual.feet[0].sole.z - dual.feet[1].sole.z - separation) < 0.002,
 		"an untapped two-foot jump keeps stance width and order")
 
-	var uneven := _walker(ElasticLine.MIN_PRETENSION, false, Walker.Mode.CLASSIC)
+	var uneven := _walker(ElasticLine.MIN_PRETENSION, false, Walker.Mode.REGULAR)
 	_launch(uneven)
 	_land(uneven, Walker.BOTH_FEET)
 	var staggered := uneven.feet[0].planted != uneven.feet[1].planted
@@ -767,7 +808,7 @@ func _test_jumps() -> void:
 	_check(staggered and uneven.feet[0].planted and uneven.feet[1].planted and uneven.manual_landing,
 		"the two shoes can contact a sloping line on separate ticks")
 
-	var pump := _walker(1250.0, false, Walker.Mode.CLASSIC)
+	var pump := _walker(1250.0, false, Walker.Mode.REGULAR)
 	_launch(pump, 0.8)
 	var first_speed := pump.velocity.y
 	_land(pump)
@@ -775,7 +816,7 @@ func _test_jumps() -> void:
 	_check(pump.velocity.y > first_speed and pump.jump_prepared,
 		"a timed second extension on the moving strap can launch faster without rearming")
 
-	var swap := _walker(1250.0, true, Walker.Mode.CLASSIC)
+	var swap := _walker(1250.0, true, Walker.Mode.REGULAR)
 	_launch(swap)
 	var launch_speed := swap.velocity
 	for tick in range(16):
@@ -790,7 +831,7 @@ func _test_jumps() -> void:
 	_check(swap.phase == Walker.Phase.LANDING and swap.torso_owner == Walker.Side.RIGHT
 		and swap.feet[1].planted and not swap.feet[0].planted, "a later tap replaces both feet with a right-foot catch")
 
-	var miss := _walker(1250.0, true, Walker.Mode.CLASSIC)
+	var miss := _walker(1250.0, true, Walker.Mode.REGULAR)
 	_launch(miss)
 	miss.velocity.x = 1.2
 	_land(miss)
@@ -802,7 +843,7 @@ func _test_jumps() -> void:
 
 
 func _test_manual_landings() -> void:
-	var drift := _walker(1250.0, true, Walker.Mode.CLASSIC)
+	var drift := _walker(1250.0, true, Walker.Mode.REGULAR)
 	_launch(drift)
 	drift.velocity.x = 0.15
 	for tick in range(120):
@@ -812,7 +853,7 @@ func _test_manual_landings() -> void:
 	_check(drift.phase == Walker.Phase.LANDING and drift.feet[0].planted and drift.pelvis.x > 0.06
 		and is_equal_approx(drift.velocity.x, 0.15), "a slight sideways miss catches without centering the stick or body")
 
-	var walker := _walker(1250.0, true, Walker.Mode.CLASSIC)
+	var walker := _walker(1250.0, true, Walker.Mode.REGULAR)
 	_launch(walker)
 	walker.velocity.x = 0.035
 	walker.velocity.z = -0.12
@@ -831,7 +872,7 @@ func _test_manual_landings() -> void:
 
 	var peaks := []
 	for bend in [0.0, 0.25]:
-		var landing := _walker(1250.0, true, Walker.Mode.CLASSIC)
+		var landing := _walker(1250.0, true, Walker.Mode.REGULAR)
 		_launch(landing)
 		_land(landing, 0, bend)
 		var peak := 0.0
@@ -874,7 +915,7 @@ func _test_rail_rebound() -> void:
 
 
 func _test_recover_on_one_foot(tension: float, side: int) -> void:
-	var walker := _walker(tension, false, Walker.Mode.CLASSIC)
+	var walker := _walker(tension, false, Walker.Mode.REGULAR)
 	walker.reset(side)
 	var standing := walker.feet[side]
 	var original_station := standing.station
@@ -909,7 +950,7 @@ func _test_recover_on_one_foot(tension: float, side: int) -> void:
 
 
 func _test_recover_from_two_feet() -> void:
-	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.CLASSIC)
+	var walker := _walker(ElasticLine.DEFAULT_PRETENSION, false, Walker.Mode.REGULAR)
 	_plant_next_foot(walker, Walker.Side.LEFT, 1.0)
 	for frame in range(36):
 		walker.step(TICK, Vector2.ZERO, Vector2.ZERO, 0.0, 0.0, 0)
@@ -953,8 +994,8 @@ func _test_turns() -> void:
 		for owner in [0, 1]:
 			_test_walking(1.0, owner, direction)
 			for rigid in [false, true]:
-				var w := _walker(1250.0, rigid, Walker.Mode.CLASSIC)
-				var reference := _walker(1250.0, rigid, Walker.Mode.CLASSIC)
+				var w := _walker(1250.0, rigid, Walker.Mode.REGULAR)
+				var reference := _walker(1250.0, rigid, Walker.Mode.REGULAR)
 				w.reset(owner)
 				reference.reset(owner)
 				w.request_turn(direction)
@@ -982,7 +1023,7 @@ func _test_turns() -> void:
 					and w.phase == Walker.Phase.BALANCING and w.recovery == Walker.Recovery.IDLE,
 					"quarter turn preserves forces for equivalent world inputs (%d, foot %d, rail %s)" % [direction, owner, rigid])
 				_check(w.stance == direction and w.heading == 1 and -w.facing.z == Vector3.RIGHT * direction
-					and w.lean.is_equal_approx(Vector2(trim.y, -trim.x) * direction * Walker.LEAN_LIMIT),
+					and w.lean.is_equal_approx(Vector2(trim.y + reach.y, -trim.x - reach.x) * direction * Walker.LEAN_LIMIT),
 					"quarter turn rotates the held lean with the body")
 				_step_with_roles(w, owner, trim, reach, 1 << other)
 				w.request_turn(direction)
@@ -1021,8 +1062,8 @@ func _test_turns() -> void:
 				_check(w.heading == 1 and w.turn_direction == direction, "line heading stays unchanged until tick 48")
 				var before := w.velocity
 				_step_with_roles(w, owner, trim, reach)
-				_check(w.heading == -1 and w.lean.x > trim.x * Walker.LEAN_LIMIT.x
-					and w.lean.y < trim.y * Walker.LEAN_LIMIT.y and w.facing.z == Vector3.FORWARD
+				_check(w.heading == -1 and w.lean.is_equal_approx(-(trim + reach) * Walker.LEAN_LIMIT)
+					and w.facing.z == Vector3.FORWARD
 					and before.distance_to(w.velocity) < 0.02, "held trims reverse without a velocity spike")
 				_idle(w, 24)
 				_check(w.heading == -1 and w.stance == direction and w.facing.z == Vector3.RIGHT * direction,
@@ -1057,7 +1098,7 @@ func _test_turn_contacts() -> void:
 							_idle(w, 1)
 					_check(not w.feet[lift].planted and w.torso_owner == 1 - lift and w.feet[1 - lift].planted,
 						"sideways lift keeps ownership on the remaining support")
-		var w := _walker(1250.0, true, Walker.Mode.CLASSIC)
+		var w := _walker(1250.0, true, Walker.Mode.REGULAR)
 		_turned_start(w, turn, 1)
 		var aim := Vector2(0.25, 0)
 		for tick in 12:
@@ -1077,7 +1118,7 @@ func _test_turn_contacts() -> void:
 func _test_turn_jumps() -> void:
 	for count in [1, 2]:
 		for buttons in [0, Walker.BOTH_FEET]:
-			var w := _walker(1250.0, true, Walker.Mode.CLASSIC)
+			var w := _walker(1250.0, true, Walker.Mode.REGULAR)
 			_turned_start(w, 1, count)
 			w.toggle_jump_prep()
 			_check(w.jump_prepared, "turning preserves jump preparation")
@@ -1139,8 +1180,8 @@ func _test_turn_inputs() -> void:
 		and camera.position.distance_to(pivot + quarter * (start - pivot)) < 0.001
 		and camera.basis.is_equal_approx(quarter * start_basis),
 		"one quarter turn keeps the custom view relative to the athlete")
-	_pad_button(JOY_BUTTON_DPAD_LEFT)
-	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_X)
+	_pad_button(JOY_BUTTON_X)
 	await _ticks(10)
 	_key_tap(KEY_P)
 	await _ticks(2)
@@ -1155,13 +1196,13 @@ func _test_turn_inputs() -> void:
 	await _ticks(48)
 	_check(w.stance == 0 and w.heading == 1 and w.turn_direction == 0,
 		"resume finishes one pivot and drops queued and menu inputs")
-	_pad_button(JOY_BUTTON_DPAD_RIGHT)
-	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_B)
+	_pad_button(JOY_BUTTON_X)
 	await _ticks(26)
 	_check(w.stance == 1 and w.turn_direction == -1, "opposite taps in one tick preserve order")
 	await _ticks(24)
-	_pad_button(JOY_BUTTON_DPAD_RIGHT)
-	_pad_button(JOY_BUTTON_DPAD_RIGHT)
+	_pad_button(JOY_BUTTON_B)
+	_pad_button(JOY_BUTTON_B)
 	await _ticks(52)
 	await process_frame
 	await process_frame
@@ -1181,7 +1222,7 @@ func _test_turn_inputs() -> void:
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
 	_key_tap(KEY_R)
-	_key_tap(KEY_LEFT)
+	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
 	_key_tap(KEY_ESCAPE)
 	await _ticks(3)
 	_check(w.heading == -1 and w.turn_direction == 0, "cancelled reset retains the reversed view")
@@ -1196,6 +1237,7 @@ func _test_game_inputs() -> void:
 	var game := Game.instantiate()
 	# Keep physical controllers from taking over the scripted gamepad.
 	game.controls = ScriptedControls.new()
+	game._course_kind = CourseView.Kind.COURT
 	root.add_child(game)
 	_check(game.line.rigid and not game.walker.automatic_weight_transfer,
 		"the game starts on the rigid rail with manual weight transfer")
@@ -1205,7 +1247,7 @@ func _test_game_inputs() -> void:
 	_pad_button(JOY_BUTTON_A)
 	await _ticks(2)
 	var walker: Walker = game.walker
-	var chooser := game.find_child("StartFootChoice", true, false) as Control
+	var chooser := game.find_child("StartChoice", true, false) as Control
 	_check(walker.torso_owner == Walker.Side.LEFT and walker.feet[0].planted and not walker.feet[1].planted,
 		"the main scene starts with one planted foot")
 
@@ -1222,13 +1264,13 @@ func _test_game_inputs() -> void:
 	var paused_line := walker.line.points.duplicate()
 	await _ticks(12)
 	_check(chooser.visible and walker.pelvis == paused_on_choice and walker.line.points == paused_line,
-		"gamepad reset waits for a foot choice with the active run paused")
-	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
+		"gamepad reset waits for an end and foot with the active run paused")
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	await _ticks(2)
 	_check(not chooser.visible and walker.feet[1].planted and not walker.feet[0].planted
 		and walker.torso_owner == Walker.Side.RIGHT and walker.feet[0].sole.x < walker.pelvis.x - 0.15
 		and is_equal_approx(walker.feet[1].station, walker.line.span / 3.0),
-		"RB starts on the right foot at the one-third position")
+		"D-pad right starts on the right foot at the court's near start")
 	var right_lean := Vector2(0.20, 0.21)
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(-0.49, 0.0))
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, right_lean)
@@ -1240,14 +1282,15 @@ func _test_game_inputs() -> void:
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
 	_pad_button(JOY_BUTTON_Y)
-	await _ticks(2)
-	var start_right := game.find_child("StartRight", true, false) as Button
-	_check(chooser.visible and start_right.has_focus(), "the chooser highlights the most recent starting foot")
-	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
 	_pad_button(JOY_BUTTON_A)
 	await _ticks(2)
+	_check(chooser.visible and walker.torso_owner == Walker.Side.RIGHT,
+		"bumper and confirm presses leave the reset choice open")
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
+	await _ticks(2)
 	_check(not chooser.visible and walker.feet[0].planted and not walker.feet[1].planted,
-		"the D-pad and confirm button can choose a left-foot start")
+		"a single D-pad left press chooses the left-foot start")
 
 	var hands: Array = game.get_node("Athlete").get("_hands")
 	var elbows: Array = game.get_node("Athlete").get("_elbows")
@@ -1261,15 +1304,15 @@ func _test_game_inputs() -> void:
 	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	_pad_button(JOY_BUTTON_DPAD_DOWN)
 	await _ticks(2)
-	_check(is_equal_approx(walker.leg_spread(), Walker.REST_WIDTH) and is_equal_approx(walker.resting_crouch(), 0.10),
-		"D-pad down adds one knee flex level without changing leg spread")
+	_check(is_equal_approx(walker.leg_spread(), 0.15) and is_equal_approx(walker.resting_crouch(), 0.10),
+		"D-pad left brings the free leg closer while down adds knee flex")
 	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	_pad_button(JOY_BUTTON_DPAD_UP)
 	await _ticks(2)
 	_check(is_equal_approx(walker.leg_spread(), Walker.REST_WIDTH) and walker.resting_crouch() == 0.0,
-		"D-pad up removes one knee flex level without changing leg spread")
+		"D-pad right widens the stance while up removes knee flex")
 	_pad_button(JOY_BUTTON_Y)
-	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	await _ticks(2)
 
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2(-0.385, 0.59))
@@ -1279,7 +1322,8 @@ func _test_game_inputs() -> void:
 	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
 	await _ticks(2)
 	_check(walker.feet[1].planted and walker.torso_owner == Walker.Side.LEFT and walker.lean == Vector2.ZERO,
-		"RB plants the foot while the held right stick stays out of torso control")
+		"RB plants the foot without immediately applying the reach input to the torso")
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
 
 	var planting_z := walker.pelvis.z
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(0.12, 0.0))
@@ -1295,8 +1339,9 @@ func _test_game_inputs() -> void:
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, left_command)
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, right_command)
 	await _ticks(2)
-	_check(walker.lean.distance_to(left_command * Walker.LEAN_LIMIT) < 0.002,
-		"with two feet planted the original stick alone sets the lean angle")
+	_check(walker.lean.distance_to((left_command + right_command) * Walker.LEAN_LIMIT) < 0.002,
+		"with two feet planted both sticks contribute to the lean angle")
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(_side_trim(walker), 0.0))
 	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
 	for tick in range(260):
@@ -1305,8 +1350,7 @@ func _test_game_inputs() -> void:
 			break
 		_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2(_side_trim(walker), 0.0))
 	_check(not walker.feet[0].planted and walker.torso_owner == Walker.Side.RIGHT
-		and walker.lean.distance_to(right_command * Walker.LEAN_LIMIT) < 0.002,
-		"the queued gamepad lift hands over to the remaining stick on release")
+		and walker.lean.is_zero_approx(), "the queued gamepad lift leaves only the remaining stick in control")
 	_pad_button(JOY_BUTTON_LEFT_STICK)
 	await _ticks(2)
 	_check(walker.jump_prepared, "L3 enables jump prep with right-foot support")
@@ -1317,7 +1361,7 @@ func _test_game_inputs() -> void:
 	_pad_stick(JOY_AXIS_LEFT_X, JOY_AXIS_LEFT_Y, Vector2.ZERO)
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
 	_pad_button(JOY_BUTTON_Y)
-	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	await _ticks(2)
 	_pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.75)
 	await _ticks(14)
@@ -1343,12 +1387,12 @@ func _test_game_inputs() -> void:
 	await _ticks(2)
 	_check(not chooser.visible and walker.phase == Walker.Phase.LANDED, "cancel leaves the fallen run in place")
 	_key_tap(KEY_R)
-	_key_tap(KEY_Q)
+	_key_tap(KEY_LEFT)
 	await _ticks(2)
 	_check(not chooser.visible and walker.phase == Walker.Phase.BALANCING and walker.feet[0].planted
 		and not walker.feet[1].planted and walker.velocity.length() < 0.005
 		and is_equal_approx(walker.feet[0].station, walker.line.span / 3.0),
-		"Q chooses a left-foot start after keyboard reset")
+		"the left arrow chooses a left-foot start after keyboard reset")
 	_key_event(KEY_SHIFT, true)
 	_key_event(KEY_I, true)
 	_key_event(KEY_J, true)
@@ -1364,12 +1408,12 @@ func _test_game_inputs() -> void:
 	var old_tension := walker.line.pretension
 	var old_spread := walker.leg_spread()
 	var old_crouch := walker.crouch_index
-	_pad_button(JOY_BUTTON_B)
-	_pad_button(JOY_BUTTON_X)
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	_key_tap(KEY_BACKSPACE)
 	await _ticks(2)
-	_check(walker.feet[0].planted and walker.feet[1].planted and not chooser.visible and not walker.jump_prepared,
-		"east, west and the old keyboard retry leave the two-foot stance alone")
+	_check(walker.feet[0].planted and walker.feet[1].planted and walker.leg_spread() == old_spread
+		and walker.turn_direction == 0 and not chooser.visible and not walker.jump_prepared,
+		"D-pad right preserves two-foot contacts without turning")
 	_key_tap(KEY_P)
 	await _ticks(3)
 	var paused_pelvis := walker.pelvis
@@ -1421,12 +1465,12 @@ func _test_game_inputs() -> void:
 	_check(panel.visible, "the controller can open dev settings")
 	_key_tap(KEY_ESCAPE)
 	_key_tap(KEY_R)
-	_key_tap(KEY_O)
+	_key_tap(KEY_RIGHT)
 	await _ticks(2)
 	_check(not panel.visible and not chooser.visible and walker.feet[1].planted and not walker.feet[0].planted
 		and walker.line.pretension == test_tension
 		and is_equal_approx(walker.feet[1].station, walker.line.span / 3.0),
-		"O chooses a right-foot start at the selected tension")
+		"the right arrow chooses a right-foot start at the selected tension")
 
 	_key_tap(KEY_P)
 	await _ticks(2)
@@ -1443,14 +1487,53 @@ func _test_game_inputs() -> void:
 	game.queue_free()
 
 
-func _test_classic_inputs() -> void:
+func _test_hud_toggle() -> void:
+	var game := Game.instantiate() as SlacklineGame
+	game.controls = ScriptedControls.new()
+	game._course_kind = CourseView.Kind.COURT
+	root.add_child(game)
+	await _ticks(3)
+	var hud := game._hud
+	var title := hud._gameplay.find_children("*", "Label", true, false).filter(
+		func(label: Label) -> bool: return label.text == "SLACKLINE").front() as Label
+	_check(title.is_visible_in_tree() and hud._mode_label.text.contains("Regular"), "Regular HUD starts visible")
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2(-0.385, 0.59))
+	await _ticks(17)
+	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2.ZERO)
+	_key_tap(KEY_H)
+	_pad_button(JOY_BUTTON_START)
+	await _ticks(2)
+	var marker := game._course._catch_mark
+	_check(not title.is_visible_in_tree() and hud._balance_dot.is_visible_in_tree() and marker.is_visible_in_tree()
+		and not hud._hint.is_visible_in_tree() and hud._dev_overlay.is_visible_in_tree(),
+		"H hides the title and hints while keeping both markers and settings accessible")
+	hud._balance_dot_toggle.button_pressed = false
+	await _ticks(3)
+	_check(not hud._balance_dot.is_visible_in_tree() and not marker.is_visible_in_tree(),
+		"the marker toggle hides both indicators while the HUD is off")
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	_pad_button(JOY_BUTTON_A)
+	await _ticks(2)
+	_check(hud.hud_enabled() and title.is_visible_in_tree(), "controller restores the HUD from Dev settings")
+	_check(not hud._balance_dot.is_visible_in_tree() and not marker.is_visible_in_tree(),
+		"restoring the HUD respects the separate marker preference")
+	hud._balance_dot_toggle.button_pressed = true
+	await _ticks(3)
+	_check(hud._balance_dot.is_visible_in_tree() and marker.is_visible_in_tree(),
+		"the marker toggle restores both indicators")
+	game.queue_free()
+
+
+func _test_regular_inputs() -> void:
 	var game := Game.instantiate()
 	game.controls = ScriptedControls.new()
+	game._course_kind = CourseView.Kind.COURT
 	root.add_child(game)
 	var walker: Walker = game.walker
-	var chooser := game.find_child("StartFootChoice", true, false) as Control
-	_check(walker.mode == Walker.Mode.CLASSIC and walker.feet[0].planted and not walker.feet[1].planted,
-		"Classic opens in the regular single-foot starting stance")
+	var chooser := game.find_child("StartChoice", true, false) as Control
+	_check(walker.mode == Walker.Mode.REGULAR and walker.feet[0].planted and not walker.feet[1].planted,
+		"Regular opens on the left foot")
 	_key_tap(KEY_P)
 	await _ticks(2)
 	var rail := game.find_child("RigidSupport", true, false) as CheckButton
@@ -1475,7 +1558,7 @@ func _test_classic_inputs() -> void:
 	_check(not walker.jump_prepared and walker.feet[0].brace > 0.4, "L3 returns to bracing after R3")
 	_pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
 	_pad_button(JOY_BUTTON_Y)
-	_pad_button(JOY_BUTTON_LEFT_SHOULDER)
+	_pad_button(JOY_BUTTON_DPAD_LEFT)
 	await _ticks(2)
 
 	_pad_stick(JOY_AXIS_RIGHT_X, JOY_AXIS_RIGHT_Y, Vector2(0.75, 0.0))
@@ -1493,8 +1576,8 @@ func _test_classic_inputs() -> void:
 
 	_pad_button(JOY_BUTTON_Y)
 	await _ticks(2)
-	_check(chooser.visible, "the north face button opens the starting-foot reset")
-	_pad_button(JOY_BUTTON_RIGHT_SHOULDER)
+	_check(chooser.visible, "the north face button opens the start chooser")
+	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	await _ticks(2)
 	_check(not chooser.visible and walker.phase == Walker.Phase.BALANCING and walker.torso_owner == Walker.Side.RIGHT
 		and not walker.feet[0].planted and not walker.jump_prepared
@@ -1526,7 +1609,7 @@ func _test_classic_inputs() -> void:
 	_key_tap(KEY_SPACE)
 	await _ticks(2)
 	_check(walker.mode == Walker.Mode.SIMULATION and walker.recovery == Walker.Recovery.IDLE and not walker.jump_prepared,
-		"Simulation leaves the Classic jump prep and recovery commands inactive")
+		"Simulation leaves the Regular jump prep and recovery commands inactive")
 
 	_key_tap(KEY_P)
 	await _ticks(2)
@@ -1540,11 +1623,103 @@ func _test_classic_inputs() -> void:
 	_check(walker.recovery == Walker.Recovery.CORRECTING and not walker.jump_prepared,
 		"keyboard Recover returns from jump prep and starts the corrections")
 	_key_tap(KEY_R)
-	_key_tap(KEY_O)
+	_key_tap(KEY_RIGHT)
 	await _ticks(2)
 	_check(walker.recovery == Walker.Recovery.IDLE and walker.torso_owner == Walker.Side.RIGHT
 		and not chooser.visible and is_equal_approx(walker.brace_strength, 0.50),
 		"keyboard reset clears recovery and keeps the brace-strength setting")
+	game.queue_free()
+
+
+func _test_courses_and_starts() -> void:
+	var game := Game.instantiate() as SlacklineGame
+	game.controls = ScriptedControls.new()
+	root.add_child(game)
+	await _ticks(2)
+	_check(game._course_kind == CourseView.Kind.FOREST and game.get_node("Course").has_node("ForestTerrain")
+		and is_equal_approx(game.walker.feet[Walker.Side.LEFT].station, SlacklineGame.START_INSET),
+		"the main scene opens on the forest at its near start")
+	_pad_button(JOY_BUTTON_BACK)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	_pad_button(JOY_BUTTON_A)
+	await _ticks(2)
+	var camera := game._camera
+	camera.set_adjustment(18.0, 0)
+	camera.set_adjustment(1.13, 2)
+	var view := camera.settings()
+	game._set_rigid_support(false)
+	game.line.set_pretension(1775.0)
+	var walker := game.walker
+	var course_menu := game.find_child("CourseChoice", true, false) as Control
+	var starts := [
+		Vector3i(JOY_BUTTON_DPAD_LEFT, Walker.End.NEAR, Walker.Side.LEFT),
+		Vector3i(JOY_BUTTON_DPAD_RIGHT, Walker.End.NEAR, Walker.Side.RIGHT),
+		Vector3i(JOY_BUTTON_DPAD_UP, Walker.End.FAR, Walker.Side.LEFT),
+		Vector3i(JOY_BUTTON_DPAD_DOWN, Walker.End.FAR, Walker.Side.RIGHT),
+	]
+	for kind: int in [CourseView.Kind.FOREST, CourseView.Kind.HIGHLINE]:
+		_pad_button(JOY_BUTTON_BACK)
+		await _ticks(2)
+		var before := game.capture.duration()
+		await _ticks(4)
+		_check(course_menu.visible and game.capture.duration() == before,
+			"the course picker pauses the run and its capture")
+		_pad_button(JOY_BUTTON_DPAD_DOWN)
+		_pad_button(JOY_BUTTON_A)
+		await _ticks(4)
+		var highline := kind == CourseView.Kind.HIGHLINE
+		var terrain := "AlpineValley" if highline else "ForestTerrain"
+		var span := 12.0 if highline else 6.4
+		_check(not course_menu.visible and game.get_node("Course").has_node(terrain)
+			and is_equal_approx(game.line.span, span) and is_equal_approx(game.line.anchor_height, 1.63),
+			"the controller loads %s with the expected line dimensions" % CourseView.NAMES[kind])
+		_check(walker.line == game.line and game._camera == camera and camera.settings() == view
+			and not game.line.rigid and game.line.pretension == 1775.0,
+			"changing course retains the camera and line settings")
+		for start: Vector3i in starts:
+			_pad_button(JOY_BUTTON_Y)
+			_pad_button(start.x)
+			await _ticks(3)
+			await process_frame
+			await process_frame
+			var heading := 1 if start.y == Walker.End.NEAR else -1
+			var station := 0.9 if heading > 0 else span - 0.9
+			_check(walker.phase == Walker.Phase.BALANCING and walker.heading == heading
+				and walker.torso_owner == start.z and walker.feet[start.z].planted
+				and not walker.feet[1 - start.z].planted
+				and is_equal_approx(walker.feet[start.z].station, station)
+				and camera.settings() == view and camera.basis.z.dot(walker.facing.z) > 0.5,
+				"%s start %s / %s places the chosen foot near its anchor with an inward view" % [
+					CourseView.NAMES[kind], Walker.End.keys()[start.y], Walker.Side.keys()[start.z],
+				])
+			_plant_next_foot(walker, start.z, 1.0)
+			var other := walker.feet[1 - start.z]
+			_check(other.planted and heading * (other.station - station) >= Walker.MIN_STEP - 0.001,
+				"%s takes a forward step into the span from the %s end" % [
+					CourseView.NAMES[kind], Walker.End.keys()[start.y],
+				])
+
+	walker._begin_fall()
+	await _ticks(104)
+	_check(walker.phase == Walker.Phase.FALLING and walker.pelvis.y < 0.0,
+		"a missed step on the highline continues below the practice floor")
+	await _ticks(120)
+	await process_frame
+	_check(walker.phase == Walker.Phase.LANDED and not game._athlete.visible,
+		"the highline ends the drop and clears the athlete from the canyon view")
+	_pad_button(JOY_BUTTON_Y)
+	_pad_button(JOY_BUTTON_DPAD_UP)
+	await _ticks(3)
+	_check(walker.phase == Walker.Phase.BALANCING and game._athlete.visible and walker.heading == -1,
+		"the far end remains available for an immediate highline retry")
+
+	_key_tap(KEY_C)
+	_key_tap(KEY_DOWN)
+	_key_tap(KEY_ENTER)
+	await _ticks(3)
+	_check(game._course_kind == CourseView.Kind.COURT and walker.fall_limit_y == 0.0
+		and walker.heading == -1 and walker.torso_owner == Walker.Side.LEFT,
+		"keyboard course selection returns to the court with the chosen end and foot")
 	game.queue_free()
 
 
@@ -1626,8 +1801,8 @@ func _test_camera_controls() -> void:
 	_pad_button(JOY_BUTTON_DPAD_RIGHT)
 	await _ticks(3)
 	_check(not camera_panel.visible and not settings.visible and camera.position.distance_to(adjusted_view) < 0.01
-		and is_equal_approx(game.walker.leg_spread(), Walker.REST_WIDTH),
-		"the camera keeps its framing when play resumes and the D-pad leaves the stance alone")
+		and is_equal_approx(game.walker.leg_spread(), 0.27),
+		"the camera keeps its framing when the D-pad returns to adjusting free-leg distance")
 
 	_key_tap(KEY_P)
 	await _ticks(2)
